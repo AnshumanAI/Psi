@@ -1,0 +1,108 @@
+package psi.rpc
+
+import org.llm4s.agent.streaming.AgentEvent
+import org.llm4s.llmconnect.model.{ AssistantMessage, ToolMessage, UserMessage }
+import psi.PsiError
+import psi.runtime.AgentSession
+
+import java.io.{ BufferedReader, InputStreamReader }
+import scala.util.Try
+
+object RpcMode:
+  def run(session: AgentSession): PsiError.Result[Unit] =
+    val in  = new BufferedReader(new InputStreamReader(System.in))
+    val out = System.out
+    var running = true
+    while running do
+      val line = in.readLine()
+      if line == null then running = false
+      else if line.trim.nonEmpty then
+        handle(session, line.trim) match
+          case Left(err) =>
+            out.println(ujson.write(ujson.Obj("type" -> "response", "success" -> false, "error" -> err.formatted)))
+          case Right(json) =>
+            out.println(json)
+        out.flush()
+    Right(())
+
+  def handle(session: AgentSession, line: String): PsiError.Result[String] =
+    Try(ujson.read(line)).toEither.left
+      .map(ex => PsiError.Protocol(s"invalid json: ${ex.getMessage}"))
+      .flatMap { json =>
+        val obj = json.obj
+        val id  = obj.get("id").flatMap(_.strOpt)
+        val tpe = obj.get("type").flatMap(_.strOpt).getOrElse("")
+        tpe match
+          case "prompt" =>
+            val message = obj.get("message").flatMap(_.strOpt).getOrElse("")
+            session.prompt(message, rpcEvents(id)).map { _ =>
+              response(id, "prompt", success = true)
+            }
+          case "get_state" =>
+            val snap = session.snapshot
+            Right(
+              response(
+                id,
+                "get_state",
+                success = true,
+                data = ujson.Obj(
+                  "model"        -> snap.model,
+                  "sessionFile"  -> snap.session.map(s => ujson.Str(s.path.toString)).getOrElse(ujson.Null),
+                  "sessionId"    -> snap.session.map(s => ujson.Str(s.header.id)).getOrElse(ujson.Null),
+                  "messageCount" -> snap.state.map(_.conversation.messages.size).getOrElse(0)
+                )
+              )
+            )
+          case "get_messages" =>
+            val msgs = session.state.toSeq.flatMap(_.conversation.messages).map(messageJson)
+            Right(response(id, "get_messages", success = true, data = ujson.Obj("messages" -> ujson.Arr.from(msgs))))
+          case "compact" =>
+            session.compact().map(_ => response(id, "compact", success = true))
+          case "new_session" =>
+            session.newSession(None).map(_ => response(id, "new_session", success = true))
+          case "abort" =>
+            Right(response(id, "abort", success = true))
+          case other =>
+            Left(PsiError.Protocol(s"unknown command: $other"))
+      }
+
+  private def rpcEvents(id: Option[String])(ev: AgentEvent): Unit =
+    val payload = ujson.Obj(
+      "type"  -> "event",
+      "event" -> ev.getClass.getSimpleName
+    )
+    id.foreach(v => payload("id") = v)
+    ev match
+      case AgentEvent.TextDelta(delta, _) =>
+        payload("delta") = delta
+      case AgentEvent.ToolCallStarted(_, name, args, _) =>
+        payload("toolName") = name
+        payload("args") = args
+      case _ => ()
+    System.out.println(ujson.write(payload))
+    System.out.flush()
+
+  private def response(id: Option[String], command: String, success: Boolean, data: ujson.Value = ujson.Null): String =
+    val obj = ujson.Obj(
+      "type"    -> "response",
+      "command" -> command,
+      "success" -> success
+    )
+    id.foreach(v => obj("id") = v)
+    if data != ujson.Null then obj("data") = data
+    ujson.write(obj)
+
+  private def messageJson(message: org.llm4s.llmconnect.model.Message): ujson.Value =
+    message match
+      case UserMessage(content) =>
+        ujson.Obj("role" -> "user", "content" -> content)
+      case AssistantMessage(contentOpt, toolCalls) =>
+        ujson.Obj(
+          "role"      -> "assistant",
+          "content"   -> contentOpt.getOrElse(""),
+          "toolCalls" -> toolCalls.size
+        )
+      case ToolMessage(content, toolCallId) =>
+        ujson.Obj("role" -> "tool", "content" -> content, "toolCallId" -> toolCallId)
+      case other =>
+        ujson.Obj("role" -> other.role.name, "content" -> other.content)
