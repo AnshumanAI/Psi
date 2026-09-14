@@ -69,20 +69,73 @@ object PsiTuiUpdate:
             s"__ui__/session ${snap.session.map(_.path.toString).getOrElse("ephemeral")} ${snap.usageLine}"
           )
         )
-      case "/compact" => Right(Msg.Submit("/compact"))
-      case "/new"     => Right(Msg.Submit("/new"))
+      case s if s.startsWith("/compact")  => Right(Msg.Submit(s))
+      case "/new"                          => Right(Msg.Submit("/new"))
+      case s if s.startsWith("/tree")      => Right(Msg.Submit(s))
+      case s if s.startsWith("/fork")      => Right(Msg.Submit(s))
+      case "/clone"                        => Right(Msg.Submit("/clone"))
+      case s if s.startsWith("/name")      => Right(Msg.Submit(s))
+      case s if s.startsWith("/thinking")  => Right(Msg.Submit(s))
+      case "/resume"                       => Right(Msg.Submit("/resume"))
+      case s if s.startsWith("/skill:")    => Right(Msg.Submit(s))
       case s if s.startsWith("/") =>
-        Left(TermFlowError.CommandError(s"unknown command: $s"))
+        val name = s.drop(1).takeWhile(!_.isWhitespace)
+        if psi.runtime.Expand.load(model.session.cwd).template(name).isDefined then Right(Msg.Submit(s))
+        else Left(TermFlowError.CommandError(s"unknown command: $s"))
       case other => Right(Msg.Submit(other))
 
   private def submit(model: Model, text: String, ctx: RuntimeCtx[Msg])(using ExecutionContext): Tui[Model, Msg] =
     text match
       case s if s.startsWith("__ui__/session") =>
         append(model, Entry(Role.Status, s.stripPrefix("__ui__/session ").trim)).tui
-      case "/compact" =>
-        model.session.compact() match
+      case s if s.startsWith("/compact") =>
+        val focus = s.stripPrefix("/compact").trim
+        model.session.compact(Option(focus).filter(_.nonEmpty)) match
           case Left(err) => model.copy(status = err.formatted).tui
           case Right(_)  => append(model.copy(status = "compacted"), Entry(Role.Status, "conversation compacted")).tui
+      case s if s == "/tree" || s.startsWith("/tree ") =>
+        val id = s.stripPrefix("/tree").trim
+        if id.isEmpty then append(model, Entry(Role.Status, model.session.treeText)).tui
+        else
+          model.session.setLeaf(id) match
+            case Left(err) => model.copy(status = err.formatted).tui
+            case Right(_)  => append(model.copy(status = s"leaf $id"), Entry(Role.Status, model.session.treeText)).tui
+      case s if s == "/fork" || s.startsWith("/fork ") =>
+        val id = Option(s.stripPrefix("/fork").trim).filter(_.nonEmpty)
+        model.session.fork(id, None) match
+          case Left(err) => model.copy(status = err.formatted).tui
+          case Right(_)  => append(model.copy(status = "forked"), Entry(Role.Status, "forked into a new session file")).tui
+      case "/clone" =>
+        model.session.cloneBranch(None) match
+          case Left(err) => model.copy(status = err.formatted).tui
+          case Right(_)  => append(model.copy(status = "cloned"), Entry(Role.Status, "cloned active branch")).tui
+      case s if s.startsWith("/name") =>
+        model.session.rename(s.stripPrefix("/name").trim) match
+          case Left(err) => model.copy(status = err.formatted).tui
+          case Right(_)  => append(model, Entry(Role.Status, s"session named ${s.stripPrefix("/name").trim}")).tui
+      case s if s == "/thinking" || s.startsWith("/thinking ") =>
+        val arg = s.stripPrefix("/thinking").trim
+        val level =
+          if arg.isEmpty then model.session.cycleThinking
+          else
+            psi.runtime.ThinkingLevel.fromString(arg) match
+              case Some(l) =>
+                model.session.setThinking(l)
+                l
+              case None => model.session.thinking
+        append(model.copy(status = s"thinking ${level.label}"), Entry(Role.Status, s"thinking ${level.label}")).tui
+      case "/resume" =>
+        model.session.listSessions match
+          case Left(err) => model.copy(status = err.formatted).tui
+          case Right(xs) =>
+            val body =
+              if xs.isEmpty then "(no sessions)"
+              else
+                xs.map { s =>
+                  val nm = s.header.name.getOrElse("(unnamed)")
+                  s"${s.header.id.take(8)} $nm ${s.path.getFileName}"
+                }.mkString("\n")
+            append(model, Entry(Role.Status, body)).tui
       case "/new" =>
         model.session.newSession(None) match
           case Left(err) => model.copy(status = err.formatted).tui
@@ -176,7 +229,14 @@ object PsiTuiUpdate:
   private def helpText: String =
     """/help     this list
       |/session  show session path and usage
-      |/compact  compress conversation context
+      |/resume   list sessions for this directory
+      |/tree [id]  show tree or jump to an entry
+      |/fork [id]  fork into a new session file
+      |/clone    duplicate the active branch
+      |/name <n> set session display name
+      |/thinking [level]  show/cycle/set thinking
+      |/compact [focus]  compress conversation context
       |/new      start a new session
+      |/skill:name [args]  load a skill
       |/quit     exit
       |Enter while running queues a steer; Escape aborts""".stripMargin

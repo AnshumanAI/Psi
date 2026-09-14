@@ -37,14 +37,15 @@ object ResourceLoader:
     searchDirs(cwd).flatMap(loadFromDir)
 
   def systemAddition(cwd: Path): Option[String] =
-    val files = loadContextFiles(cwd)
-    if files.isEmpty then None
-    else
-      Some(
-        files
-          .map { case (name, body) => s"## $name\n$body" }
-          .mkString("Project context files:\n\n", "\n\n", "")
-      )
+    val files  = loadContextFiles(cwd)
+    val skills = Skills.catalogXml(Skills.load(cwd))
+    val parts  = List(
+      Option.when(files.nonEmpty)(
+        files.map { case (name, body) => s"## $name\n$body" }.mkString("Project context files:\n\n", "\n\n", "")
+      ),
+      Option.when(skills.nonEmpty)(s"Available skills. Use the read tool on the skill location when needed.\n$skills")
+    ).flatten
+    if parts.isEmpty then None else Some(parts.mkString("\n\n"))
 
   private def label(dir: Path, name: String): String =
     s"$dir/$name"

@@ -72,10 +72,14 @@ object RpcMode:
                 "get_state",
                 success = true,
                 data = ujson.Obj(
-                  "model"        -> snap.model,
-                  "sessionFile"  -> snap.session.map(s => ujson.Str(s.path.toString)).getOrElse(ujson.Null),
-                  "sessionId"    -> snap.session.map(s => ujson.Str(s.header.id)).getOrElse(ujson.Null),
-                  "messageCount" -> snap.state.map(_.conversation.messages.size).getOrElse(0)
+                  "model"          -> snap.model,
+                  "thinkingLevel"  -> session.thinking.label,
+                  "isStreaming"    -> session.isRunning,
+                  "sessionFile"    -> snap.session.map(s => ujson.Str(s.path.toString)).getOrElse(ujson.Null),
+                  "sessionId"      -> snap.session.map(s => ujson.Str(s.header.id)).getOrElse(ujson.Null),
+                  "sessionName"    -> snap.session.flatMap(_.header.name).map(ujson.Str(_)).getOrElse(ujson.Null),
+                  "leafId"         -> snap.session.flatMap(_.leafId).map(ujson.Str(_)).getOrElse(ujson.Null),
+                  "messageCount"   -> snap.state.map(_.conversation.messages.size).getOrElse(0)
                 )
               )
             )
@@ -89,6 +93,19 @@ object RpcMode:
           case "abort" =>
             session.abort()
             Right(response(id, "abort", success = true))
+          case "set_thinking_level" =>
+            val raw = obj.get("level").flatMap(_.strOpt).getOrElse("")
+            psi.runtime.ThinkingLevel.fromString(raw) match
+              case None => Left(PsiError.Protocol(s"unknown thinking level: $raw"))
+              case Some(level) =>
+                session.setThinking(level)
+                Right(response(id, "set_thinking_level", success = true, data = ujson.Obj("level" -> level.label)))
+          case "cycle_thinking_level" =>
+            val level = session.cycleThinking
+            Right(response(id, "cycle_thinking_level", success = true, data = ujson.Obj("level" -> level.label)))
+          case "set_leaf" =>
+            val leaf = obj.get("id").flatMap(_.strOpt).getOrElse("")
+            session.setLeaf(leaf).map(_ => response(id, "set_leaf", success = true, data = ujson.Obj("leafId" -> leaf)))
           case other =>
             Left(PsiError.Protocol(s"unknown command: $other"))
       }

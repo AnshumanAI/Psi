@@ -51,3 +51,21 @@ object SessionTree:
 
   def exists(entries: Vector[SessionEntry], id: String): Boolean =
     entries.exists(_.id == id)
+
+  def render(entries: Vector[SessionEntry], leafId: Option[String]): String =
+    if entries.isEmpty then "(empty session)"
+    else
+      val byParent = entries.groupBy(_.parentId)
+      def preview(e: SessionEntry): String =
+        val raw = e match
+          case MessageEntry(_, _, _, message) => message.content
+          case c: CompactionEntry             => s"[compact] ${c.summary}"
+          case b: BranchSummaryEntry          => s"[branch] ${b.summary}"
+          case other                          => s"[${other.tpe}]"
+        raw.replace('\n', ' ').take(72)
+      def lines(parent: Option[String], indent: String): Vector[String] =
+        byParent.getOrElse(parent, Vector.empty).flatMap { e =>
+          val mark = if leafId.contains(e.id) then "  ←" else ""
+          (s"$indent${e.id} ${preview(e)}$mark") +: lines(Some(e.id), indent + "  ")
+        }
+      lines(None, "").mkString("\n")

@@ -27,7 +27,7 @@ object PsiTuiView:
     val running = model.pending match
       case Pending.Running(_) => " · running"
       case Pending.Idle       => ""
-    val title = s"psi — ${model.session.modelName}$running"
+    val title = s"psi — ${model.session.modelName} · ${model.session.thinking.label}$running"
     val help  = "Enter send · /help · Ctrl+C quit"
     val snap  = model.session.snapshot
     val footerRight = snap.usageLine

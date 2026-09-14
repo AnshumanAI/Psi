@@ -31,6 +31,13 @@ class SessionTreeSpec extends AnyFunSuite:
     assert(SessionTree.commonAncestor(tree, "a2", "a3").contains("a1"))
   }
 
+  test("render marks the active leaf") {
+    val text = SessionTree.render(tree, Some("a2"))
+    assert(text.contains("a2"))
+    assert(text.contains("←"))
+    assert(text.contains("approach A"))
+  }
+
   test("compaction replaces the discarded span with a summary") {
     val entries = tree.take(4) :+ CompactionEntry(
       id = "cmp1",

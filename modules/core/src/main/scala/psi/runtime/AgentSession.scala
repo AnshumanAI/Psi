@@ -12,7 +12,7 @@ import org.llm4s.toolapi.ToolRegistry
 import psi.PsiError
 import psi.graph.{ Graph, TurnGraph }
 import psi.resources.ResourceLoader
-import psi.session.{ LoadedSession, SessionStore }
+import psi.session.{ LoadedSession, SessionStore, SessionTree }
 import psi.tools.CodingTools
 
 import java.nio.file.Path
@@ -74,14 +74,61 @@ final class AgentSession(
     current = current.clearQueue
     (steering, follow)
 
+  def thinking: ThinkingLevel = current.thinking
+
+  def setThinking(level: ThinkingLevel): Unit =
+    current = current.copy(thinking = level)
+
+  def cycleThinking: ThinkingLevel =
+    val next = current.thinking.next
+    setThinking(next)
+    next
+
+  def treeText: String =
+    current.loaded match
+      case None    => "(no session)"
+      case Some(l) => SessionTree.render(l.entries, l.leafId)
+
+  def rename(name: String): PsiError.Result[Unit] =
+    val trimmed = name.trim
+    if trimmed.isEmpty then Left(PsiError.Session("name must not be empty"))
+    else
+      current.loaded match
+        case None => Left(PsiError.Session("no session to name"))
+        case Some(l) =>
+          current = current.copy(loaded = Some(l.copy(header = l.header.copy(name = Some(trimmed)))))
+          Right(())
+
+  def listSessions: PsiError.Result[Vector[LoadedSession]] =
+    SessionStore.list(cwd)
+
   def setLeaf(id: String): PsiError.Result[Unit] =
-    SessionOps.setLeaf(id).run(current).map(s => current = s)
+    SessionOps.setLeaf(id).run(current).flatMap { s =>
+      s.loaded match
+        case None =>
+          current = s
+          Right(())
+        case Some(loaded) =>
+          AgentSession.restoreState(loaded, tools).map { st =>
+            current = s.copy(agent = st)
+          }
+    }
 
   def fork(atLeaf: Option[String], name: Option[String]): PsiError.Result[Unit] =
-    SessionOps.fork(atLeaf, name).run(current).map(s => current = s)
+    SessionOps.fork(atLeaf, name).run(current).flatMap(adopt)
 
   def cloneBranch(name: Option[String]): PsiError.Result[Unit] =
-    SessionOps.cloneBranch(name).run(current).map(s => current = s)
+    SessionOps.cloneBranch(name).run(current).flatMap(adopt)
+
+  private def adopt(s: SessionState): PsiError.Result[Unit] =
+    s.loaded match
+      case None =>
+        current = s
+        Right(())
+      case Some(loaded) =>
+        AgentSession.restoreState(loaded, tools).map { st =>
+          current = s.copy(agent = st)
+        }
 
   def prompt(text: String, onEvent: AgentEvent => Unit = _ => ()): PsiError.Result[AgentState] =
     cancelled.set(false)
@@ -101,7 +148,7 @@ final class AgentSession(
           }
       }
       TurnGraph
-        .compile(TurnGraph.noopCompact, act)
+        .compile(TurnGraph.noopCompact, act, Expand.node(cwd))
         .run(TurnGraph.TurnState(current, text, () => cancelled.get()))
         .flatMap { t =>
           current = t.session
@@ -158,8 +205,24 @@ final class AgentSession(
     onEvent: AgentEvent => Unit
   ): PsiError.Result[SessionState] =
     val addition = ResourceLoader.systemAddition(cwd)
+    val prior =
+      before.agent
+        .map(_.copy(conversation = before.conversation))
+        .orElse {
+          val msgs = before.conversation.messages
+          if msgs.isEmpty then None
+          else
+            Some(
+              AgentState(
+                conversation = before.conversation,
+                tools = tools,
+                initialQuery = msgs.collectFirst { case UserMessage(c) => c },
+                status = AgentStatus.Complete
+              )
+            )
+        }
     val result =
-      before.agent match
+      prior match
         case None =>
           agent
             .runWithEvents(
@@ -171,10 +234,9 @@ final class AgentSession(
             .left
             .map(PsiError.Llm.apply)
         case Some(prev) =>
-          val synced = prev.copy(conversation = before.conversation)
           agent
             .continueConversationWithEvents(
-              previousState = synced,
+              previousState = prev,
               newUserMessage = query,
               onEvent = onEvent
             )
@@ -198,12 +260,10 @@ final class AgentSession(
           case Some(s) => Right(s)
           case None    => SessionStore.create(cwd, None)
       base.flatMap { loaded =>
-        val oldMsgs = before.agent.map(_.conversation.messages).getOrElse(Seq.empty)
-        val newMsgs =
-          if before.agent.isEmpty then next.conversation.messages
-          else next.conversation.messages.drop(oldMsgs.size)
+        val oldMsgs = before.agent.map(_.conversation.messages).filter(_.nonEmpty).getOrElse(before.conversation.messages)
+        val newMsgs = next.conversation.messages.drop(oldMsgs.size)
         val toWrite =
-          if before.agent.isEmpty && newMsgs.headOption.forall(!_.isInstanceOf[UserMessage]) then
+          if oldMsgs.isEmpty && newMsgs.headOption.forall(!_.isInstanceOf[UserMessage]) then
             UserMessage(firstQuery) +: newMsgs
           else newMsgs
         toWrite.foldLeft[PsiError.Result[LoadedSession]](Right(loaded)) { (acc, msg) =>
@@ -233,14 +293,24 @@ object AgentSession:
       state <- existing match
         case Some(s) => restoreState(s, tools)
         case None    => Right(None)
-    yield AgentSession(
-      client,
-      tools,
-      cwd,
-      provider,
-      persist,
-      SessionState(persist, cwd, session, state)
-    )
+    yield
+      val cfg = Settings.load(cwd)
+      AgentSession(
+        client,
+        tools,
+        cwd,
+        provider,
+        persist,
+        SessionState(
+          persist,
+          cwd,
+          session,
+          state,
+          steeringMode = cfg.steeringMode,
+          followUpMode = cfg.followUpMode,
+          thinking = cfg.thinking
+        )
+      )
 
   private def loadProvider(using ModelRegistryService) =
     ProviderSelect

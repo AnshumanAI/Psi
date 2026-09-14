@@ -56,11 +56,12 @@ object TurnGraph:
 
   def compile(
     compact: Graph.Node[TurnState],
-    act: Graph.Node[TurnState]
+    act: Graph.Node[TurnState],
+    expandNode: Graph.Node[TurnState] = expand
   ): Graph.Compiled[TurnState] =
     Graph.compile(
       "expand",
-      "expand"    -> expand,
+      "expand"    -> expandNode,
       "compact"   -> compact,
       "act"       -> act,
       "steer"     -> drainSteer,
