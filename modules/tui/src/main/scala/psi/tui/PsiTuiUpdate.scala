@@ -46,8 +46,10 @@ object PsiTuiUpdate:
       case KeyDecoder.InputKey.Ctrl('C') => Tui(model, Cmd.Exit)
       case KeyDecoder.InputKey.Escape =>
         model.pending match
-          case Pending.Idle       => Tui(model, Cmd.Exit)
-          case Pending.Running(_) => model.copy(status = "running — wait or Ctrl+C to quit").tui
+          case Pending.Idle => Tui(model, Cmd.Exit)
+          case Pending.Running(_) =>
+            model.session.abort()
+            model.copy(status = "aborting…").tui
       case _ =>
         val (nextPrompt, maybeCmd) =
           PromptHistory.handleKey[Msg](model.prompt, key)(parseSubmit(model))
@@ -93,6 +95,16 @@ object PsiTuiUpdate:
               )
               .tui
       case prompt =>
+        model.pending match
+          case Pending.Running(_) =>
+            model.session.steer(prompt) match
+              case Left(err) => model.copy(status = err.formatted).tui
+              case Right(_) =>
+                append(model, Entry(Role.Status, s"queued steer: $prompt")).copy(status = "steer queued").tui
+          case Pending.Idle =>
+            startTurn(model, prompt, ctx)
+
+  private def startTurn(model: Model, prompt: String, ctx: RuntimeCtx[Msg])(using ExecutionContext): Tui[Model, Msg] =
         val gen  = model.generation + 1
         val pump = new EventPump
         Sub.Every(40L, () => Msg.PumpTick, ctx)
@@ -166,4 +178,5 @@ object PsiTuiUpdate:
       |/session  show session path and usage
       |/compact  compress conversation context
       |/new      start a new session
-      |/quit     exit""".stripMargin
+      |/quit     exit
+      |Enter while running queues a steer; Escape aborts""".stripMargin

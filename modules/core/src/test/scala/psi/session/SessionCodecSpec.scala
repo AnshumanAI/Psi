@@ -34,6 +34,24 @@ class SessionCodecSpec extends AnyFunSuite:
       case other => fail(s"unexpected $other")
   }
 
+  test("compaction and branch_summary round-trip") {
+    val cmp = CompactionEntry("c1", Some("abcd1234"), "2026-01-01T00:00:00Z", "sum", 9, Some("abcd1234"))
+    val br  = BranchSummaryEntry("b1", Some("c1"), "2026-01-01T00:00:01Z", "left path", Some("c1"))
+    SessionCodec.readEntry(SessionCodec.writeEntry(cmp)) match
+      case Right(CompactionEntry(id, _, _, summary, tokens, kept)) =>
+        assert(id == "c1")
+        assert(summary == "sum")
+        assert(tokens == 9)
+        assert(kept.contains("abcd1234"))
+      case other => fail(s"unexpected $other")
+    SessionCodec.readEntry(SessionCodec.writeEntry(br)) match
+      case Right(BranchSummaryEntry(id, _, _, summary, from)) =>
+        assert(id == "b1")
+        assert(summary == "left path")
+        assert(from.contains("c1"))
+      case other => fail(s"unexpected $other")
+  }
+
   test("session store create load append") {
     val cwd = Files.createTempDirectory("psi-session-")
     val created = SessionStore.create(cwd, Some("t")).fold(err => fail(err.formatted), identity)

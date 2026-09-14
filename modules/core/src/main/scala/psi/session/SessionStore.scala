@@ -17,8 +17,9 @@ final case class LoadedSession(
   leafId: Option[String]
 ):
   def conversation: Conversation =
-    val msgs = entries.collect { case MessageEntry(_, _, _, message) => message }
-    Conversation(msgs)
+    SessionTree.conversation(entries, leafId)
+
+  def activePath: Vector[SessionEntry] = SessionTree.pathTo(entries, leafId)
 
   def lastParentId: Option[String] = leafId.orElse(entries.lastOption.map(_.id))
 
@@ -107,6 +108,54 @@ object SessionStore:
 
   def mostRecent(cwd: Path): PsiError.Result[Option[LoadedSession]] =
     list(cwd).map(_.headOption)
+
+  def find(cwd: Path, pathOrId: String): PsiError.Result[Option[LoadedSession]] =
+    val asPath = Path.of(pathOrId)
+    if Files.isRegularFile(asPath) then load(asPath).map(Some(_))
+    else
+      list(cwd).map { sessions =>
+        sessions.find { s =>
+          s.header.id == pathOrId || s.header.id.startsWith(pathOrId) ||
+          s.path.getFileName.toString.contains(pathOrId)
+        }
+      }
+
+  def setLeaf(session: LoadedSession, id: String): PsiError.Result[LoadedSession] =
+    if SessionTree.exists(session.entries, id) then Right(session.copy(leafId = Some(id)))
+    else Left(PsiError.Session(s"unknown entry id $id"))
+
+  def fork(
+    from: LoadedSession,
+    cwd: Path,
+    atLeaf: Option[String],
+    name: Option[String]
+  ): PsiError.Result[LoadedSession] =
+    val leaf    = atLeaf.orElse(from.leafId)
+    val copied  = SessionTree.pathTo(from.entries, leaf)
+    val created = create(cwd, name).map { blank =>
+      blank.copy(header = blank.header.copy(parentSession = Some(from.path.toString)))
+    }
+    created.flatMap { blank =>
+      Try {
+        Files.writeString(
+          blank.path,
+          SessionCodec.writeHeader(blank.header.copy(parentSession = Some(from.path.toString))) +
+            System.lineSeparator(),
+          StandardCharsets.UTF_8
+        )
+      }.toEither.left
+        .map(ex => PsiError.fromThrowable("failed to rewrite forked header", ex))
+        .flatMap { _ =>
+          copied.foldLeft[PsiError.Result[LoadedSession]](
+            Right(blank.copy(header = blank.header.copy(parentSession = Some(from.path.toString))))
+          ) { (acc, entry) =>
+            acc.flatMap(append(_, entry))
+          }
+        }
+    }
+
+  def cloneBranch(from: LoadedSession, cwd: Path, name: Option[String]): PsiError.Result[LoadedSession] =
+    fork(from, cwd, from.leafId, name)
 
   def conversationWithoutSystem(conversation: Conversation): Conversation =
     Conversation(conversation.messages.filterNot(_.isInstanceOf[SystemMessage]))

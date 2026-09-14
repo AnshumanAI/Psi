@@ -25,6 +25,8 @@ final case class Options(
   resume: Boolean,
   noSession: Boolean,
   name: Option[String],
+  sessionRef: Option[String],
+  forkRef: Option[String],
   version: Boolean
 ):
   def mode: Mode =
@@ -52,7 +54,7 @@ object PsiCommand:
     Opts.flag("continue", short = "c", help = "Continue the most recent session for this directory").orFalse
 
   private val resumeOpt =
-    Opts.flag("resume", short = "r", help = "Resume the most recent session (same as --continue)").orFalse
+    Opts.flag("resume", short = "r", help = "Resume the most recent session for this directory").orFalse
 
   private val noSessionOpt =
     Opts.flag("no-session", help = "Do not persist a session file").orFalse
@@ -60,11 +62,28 @@ object PsiCommand:
   private val nameOpt =
     Opts.option[String]("name", short = "n", help = "Session display name").orNone
 
+  private val sessionOpt =
+    Opts.option[String]("session", help = "Load a session file path or id").orNone
+
+  private val forkOpt =
+    Opts.option[String]("fork", help = "Fork a session file path or id into a new session").orNone
+
   private val versionOpt =
     Opts.flag("version", help = "Print version and exit").orFalse
 
   val opts: Opts[Options] =
-    (printOpt, jsonOpt, rpcOpt, continueOpt, resumeOpt, noSessionOpt, nameOpt, versionOpt).mapN(Options.apply)
+    (
+      printOpt,
+      jsonOpt,
+      rpcOpt,
+      continueOpt,
+      resumeOpt,
+      noSessionOpt,
+      nameOpt,
+      sessionOpt,
+      forkOpt,
+      versionOpt
+    ).mapN(Options.apply)
 
   def run(options: Options): Unit =
     if options.version then
@@ -94,9 +113,21 @@ object PsiCommand:
 
   private def resolveExisting(cwd: Path, options: Options): PsiError.Result[Option[LoadedSession]] =
     if options.noSession then Right(None)
+    else if options.forkRef.isDefined then
+      loadRef(cwd, options.forkRef.get).flatMap { src =>
+        SessionStore.fork(src, cwd, src.leafId, options.name).map(Some(_))
+      }
+    else if options.sessionRef.isDefined then
+      loadRef(cwd, options.sessionRef.get).map(Some(_))
     else if options.continueRecent || options.resume then
       SessionStore.mostRecent(cwd).flatMap {
         case Some(s) => Right(Some(s))
         case None    => Left(PsiError.Session("no previous session for this directory"))
       }
     else Right(None)
+
+  private def loadRef(cwd: Path, pathOrId: String): PsiError.Result[LoadedSession] =
+    SessionStore.find(cwd, pathOrId).flatMap {
+      case Some(s) => Right(s)
+      case None    => Left(PsiError.Session(s"session not found: $pathOrId"))
+    }

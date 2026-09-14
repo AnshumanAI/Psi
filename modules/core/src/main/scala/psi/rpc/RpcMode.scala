@@ -35,9 +35,35 @@ object RpcMode:
         tpe match
           case "prompt" =>
             val message = obj.get("message").flatMap(_.strOpt).getOrElse("")
-            session.prompt(message, rpcEvents(id)).map { _ =>
-              response(id, "prompt", success = true)
-            }
+            val behavior = obj.get("streamingBehavior").flatMap(_.strOpt)
+            val queued =
+              if session.isRunning then
+                behavior match
+                  case Some("steer")    => session.steer(message).map(_ => response(id, "prompt", success = true))
+                  case Some("followUp") => session.followUp(message).map(_ => response(id, "prompt", success = true))
+                  case _ =>
+                    Left(PsiError.Protocol("agent is running; set streamingBehavior to steer or followUp"))
+              else session.prompt(message, rpcEvents(id)).map(_ => response(id, "prompt", success = true))
+            queued
+          case "steer" =>
+            val message = obj.get("message").flatMap(_.strOpt).getOrElse("")
+            session.steer(message).map(_ => response(id, "steer", success = true))
+          case "follow_up" =>
+            val message = obj.get("message").flatMap(_.strOpt).getOrElse("")
+            session.followUp(message).map(_ => response(id, "follow_up", success = true))
+          case "clear_queue" =>
+            val (steering, follow) = session.clearQueue()
+            Right(
+              response(
+                id,
+                "clear_queue",
+                success = true,
+                data = ujson.Obj(
+                  "steering" -> ujson.Arr.from(steering),
+                  "followUp" -> ujson.Arr.from(follow)
+                )
+              )
+            )
           case "get_state" =>
             val snap = session.snapshot
             Right(
@@ -61,6 +87,7 @@ object RpcMode:
           case "new_session" =>
             session.newSession(None).map(_ => response(id, "new_session", success = true))
           case "abort" =>
+            session.abort()
             Right(response(id, "abort", success = true))
           case other =>
             Left(PsiError.Protocol(s"unknown command: $other"))

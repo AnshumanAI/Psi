@@ -12,10 +12,24 @@ Psi is a product on top of llm4s, not a second LLM SDK. Default tools are `read`
 
 ## Configure
 
+Set `PSI_PROVIDER` to a named block, or just set the matching API key (first match wins: OpenRouter, Anthropic, OpenAI, Gemini, Azure, DeepSeek, Mistral, Cohere, Z.ai, Ollama).
+
 ```powershell
 $env:OPENROUTER_API_KEY = "sk-or-..."
 $env:OPENROUTER_MODEL = "anthropic/claude-sonnet-4.5"
 ```
+
+```powershell
+$env:PSI_PROVIDER = "anthropic-main"
+$env:ANTHROPIC_API_KEY = "sk-ant-..."
+```
+
+```powershell
+$env:PSI_PROVIDER = "openai-main"
+$env:OPENAI_API_KEY = "sk-..."
+```
+
+Other named providers: `gemini-main`, `azure-main`, `deepseek-main`, `mistral-main`, `cohere-main`, `zai-main`, `ollama-local`.
 
 ## Run
 
