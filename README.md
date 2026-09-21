@@ -1,5 +1,9 @@
 # Psi
 
+<p align="center">
+  <img src="psi-logo.png" alt="Psi logo" width="180">
+</p>
+
 A Pi-style coding-agent harness in Scala 3, built on published [llm4s](https://github.com/llm4s/llm4s) and [termflow](https://github.com/llm4s/termflow).
 
 Psi is a product on top of llm4s, not a second LLM SDK. Default tools are `read`, `write`, `edit`, and `bash`.
