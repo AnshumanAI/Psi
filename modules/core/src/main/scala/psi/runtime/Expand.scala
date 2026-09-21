@@ -3,6 +3,7 @@ package psi.runtime
 import psi.PsiError
 import psi.graph.{ Graph, TurnGraph }
 import psi.resources.{ PromptTemplate, PromptTemplates, Skill, Skills }
+import psi.tools.CodingTools
 
 import java.nio.file.Path
 
@@ -16,9 +17,11 @@ final case class ExpandCatalog(
   def template(name: String): Option[PromptTemplate] =
     templates.find(_.name == name)
 
-  def expand(input: String): PsiError.Result[String] =
+  def expand(input: String, cwd: Path = Path.of(".")): PsiError.Result[String] =
     val trimmed = input.trim
     if trimmed.isEmpty then Left(PsiError.Protocol("empty prompt"))
+    else if trimmed.startsWith("!!") then Left(PsiError.Protocol("silent !! commands are handled by the TUI"))
+    else if trimmed.startsWith("!") then bang(cwd, trimmed.drop(1))
     else if trimmed.startsWith("/skill:") then
       val rest     = trimmed.drop("/skill:".length).trim
       val (name, args) = splitName(rest)
@@ -33,6 +36,19 @@ final case class ExpandCatalog(
         case None    => Right(trimmed)
     else Right(trimmed)
 
+  private def bang(cwd: Path, command: String): PsiError.Result[String] =
+    CodingTools.run(cwd, command) match
+      case Left(err) => Left(PsiError.Tool(err))
+      case Right(r) =>
+        Right(
+          s"""I ran: `${r.command}`
+             |exit: ${r.exitCode}${if r.timedOut then " (timed out)" else ""}
+             |stdout:
+             |${r.stdout}
+             |stderr:
+             |${r.stderr}""".stripMargin
+        )
+
   private def splitName(rest: String): (String, String) =
     val idx = rest.indexWhere(_.isWhitespace)
     if idx < 0 then (rest, "")
@@ -46,5 +62,5 @@ object Expand:
     val catalog = load(cwd)
     Graph.node { t =>
       if t.cancelled() then Left(PsiError.Cancelled())
-      else catalog.expand(t.input).map(in => t.copy(input = in))
+      else catalog.expand(t.input, cwd).map(in => t.copy(input = in))
     }

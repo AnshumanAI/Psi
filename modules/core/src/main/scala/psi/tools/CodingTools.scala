@@ -195,6 +195,9 @@ object CodingTools:
       do ()
       count
 
+  def run(root: Path, command: String): Either[String, BashResult] =
+    runCommand(root, command)
+
   private def runCommand(root: Path, command: String): Either[String, BashResult] =
     val trimmed = command.trim
     if trimmed.isEmpty then Left("command must not be empty")
