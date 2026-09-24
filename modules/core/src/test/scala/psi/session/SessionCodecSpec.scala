@@ -52,6 +52,17 @@ class SessionCodecSpec extends AnyFunSuite:
       case other => fail(s"unexpected $other")
   }
 
+  test("model_change round-trips") {
+    val entry = ModelChangeEntry("m1", Some("abcd1234"), "2026-01-01T00:00:00Z", "anthropic-main", "claude-sonnet-4-5")
+    SessionCodec.readEntry(SessionCodec.writeEntry(entry)) match
+      case Right(ModelChangeEntry(id, parentId, _, provider, modelId)) =>
+        assert(id == "m1")
+        assert(parentId.contains("abcd1234"))
+        assert(provider == "anthropic-main")
+        assert(modelId == "claude-sonnet-4-5")
+      case other => fail(s"unexpected $other")
+  }
+
   test("session store create load append") {
     val cwd = Files.createTempDirectory("psi-session-")
     val created = SessionStore.create(cwd, Some("t")).fold(err => fail(err.formatted), identity)

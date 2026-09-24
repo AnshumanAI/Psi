@@ -20,6 +20,11 @@ object Graph:
 
   def pure[S](f: S => S): Node[S] = Kleisli(s => Right(f(s)))
 
+  def compose[S](nodes: Node[S]*): Node[S] =
+    nodes.foldLeft(pure[S](identity)) { (acc, n) =>
+      Kleisli(s => acc.run(s).flatMap(n.run))
+    }
+
   enum Route:
     case Next(id: String)
     case End

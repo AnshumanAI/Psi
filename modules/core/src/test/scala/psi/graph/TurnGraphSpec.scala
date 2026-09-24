@@ -57,6 +57,21 @@ class TurnGraphSpec extends AnyFunSuite:
       case other                       => fail(s"unexpected $other")
   }
 
+  test("beforePrompt and beforeCompact hooks run in order") {
+    val seen = scala.collection.mutable.ArrayBuffer.empty[String]
+    def mark(label: String): Graph.Node[TurnGraph.TurnState] =
+      Graph.pure { t =>
+        seen += label
+        t
+      }
+    val hooks =
+      TurnGraph.ExtensionHooks(beforeCompact = Vector(mark("compact-a")))
+        .andThen(TurnGraph.ExtensionHooks(beforeCompact = Vector(mark("compact-b")), beforePrompt = Vector(mark("prompt"))))
+    val g = TurnGraph.compile(TurnGraph.noopCompact, recordingAct(seen), hooks = hooks)
+    assert(g.run(TurnGraph.TurnState(session(), "hello")).isRight)
+    assert(seen.toVector == Vector("compact-a", "compact-b", "prompt", "hello"))
+  }
+
   test("empty prompt is a protocol error") {
     val g = TurnGraph.compile(TurnGraph.noopCompact, TurnGraph.noopCompact)
     g.run(TurnGraph.TurnState(session(), "  ")) match

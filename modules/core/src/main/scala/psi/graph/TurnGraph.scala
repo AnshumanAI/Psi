@@ -46,8 +46,10 @@ object TurnGraph:
     if t.cancelled() then Graph.Route.End
     else
       id match
-        case "expand" | "steer" | "followUp" => Graph.Route.Next("compact")
-        case "compact"                       => Graph.Route.Next("act")
+        case "expand" | "steer" | "followUp" => Graph.Route.Next("beforeCompact")
+        case "beforeCompact"                 => Graph.Route.Next("compact")
+        case "compact"                       => Graph.Route.Next("beforePrompt")
+        case "beforePrompt"                  => Graph.Route.Next("act")
         case "act" =>
           if t.session.steering.nonEmpty then Graph.Route.Next("steer")
           else if t.session.followUp.nonEmpty then Graph.Route.Next("followUp")
@@ -57,15 +59,35 @@ object TurnGraph:
   def compile(
     compact: Graph.Node[TurnState],
     act: Graph.Node[TurnState],
-    expandNode: Graph.Node[TurnState] = expand
+    expandNode: Graph.Node[TurnState] = expand,
+    hooks: ExtensionHooks = ExtensionHooks.empty
   ): Graph.Compiled[TurnState] =
     Graph.compile(
       "expand",
-      "expand"    -> expandNode,
-      "compact"   -> compact,
-      "act"       -> act,
-      "steer"     -> drainSteer,
-      "followUp"  -> drainFollowUp
+      "expand"        -> expandNode,
+      "beforeCompact" -> hooks.compactNode,
+      "compact"       -> compact,
+      "beforePrompt"  -> hooks.promptNode,
+      "act"           -> act,
+      "steer"         -> drainSteer,
+      "followUp"      -> drainFollowUp
     )(route, maxHops = 64)
 
   def noopCompact: Graph.Node[TurnState] = Graph.pure(identity)
+
+  /** Optional arrows around compact and the llm4s act node. */
+  final case class ExtensionHooks(
+    beforeCompact: Vector[Graph.Node[TurnState]] = Vector.empty,
+    beforePrompt: Vector[Graph.Node[TurnState]] = Vector.empty
+  ):
+    def andThen(other: ExtensionHooks): ExtensionHooks =
+      ExtensionHooks(
+        beforeCompact ++ other.beforeCompact,
+        beforePrompt ++ other.beforePrompt
+      )
+
+    def compactNode: Graph.Node[TurnState] = Graph.compose(beforeCompact*)
+    def promptNode: Graph.Node[TurnState]  = Graph.compose(beforePrompt*)
+
+  object ExtensionHooks:
+    val empty: ExtensionHooks = ExtensionHooks()

@@ -5,6 +5,13 @@ import psi.PsiError
 
 class GraphSpec extends AnyFunSuite:
 
+  test("compose sequences kleisli nodes") {
+    val inc = Graph.pure[Int](_ + 1)
+    val dbl = Graph.pure[Int](_ * 2)
+    assert(Graph.compose(inc, dbl).run(3) == Right(8))
+    assert(Graph.compose[Int]().run(3) == Right(3))
+  }
+
   test("linear kleisli graph") {
     val inc  = Graph.pure[Int](_ + 1)
     val dbl  = Graph.pure[Int](_ * 2)

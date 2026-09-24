@@ -15,7 +15,9 @@ val declineVersion   = "2.4.1"
 val scalatestVersion = "3.2.19"
 
 lazy val commonSettings = Seq(
-  Test / fork := true
+  Test / fork := true,
+  Compile / doc / sources := Seq.empty,
+  Compile / packageDoc / publishArtifact := false
 )
 
 lazy val `psi-core` = (project in file("modules/core"))

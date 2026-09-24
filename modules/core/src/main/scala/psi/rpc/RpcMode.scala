@@ -73,6 +73,7 @@ object RpcMode:
                 success = true,
                 data = ujson.Obj(
                   "model"          -> snap.model,
+                  "provider"       -> session.providerName,
                   "thinkingLevel"  -> session.thinking.label,
                   "isStreaming"    -> session.isRunning,
                   "sessionFile"    -> snap.session.map(s => ujson.Str(s.path.toString)).getOrElse(ujson.Null),
@@ -106,6 +107,31 @@ object RpcMode:
           case "set_leaf" =>
             val leaf = obj.get("id").flatMap(_.strOpt).getOrElse("")
             session.setLeaf(leaf).map(_ => response(id, "set_leaf", success = true, data = ujson.Obj("leafId" -> leaf)))
+          case "set_model" =>
+            val name =
+              obj.get("provider").flatMap(_.strOpt).orElse(obj.get("model").flatMap(_.strOpt)).getOrElse("").trim
+            if name.isEmpty then
+              Right(
+                response(
+                  id,
+                  "set_model",
+                  success = true,
+                  data = ujson.Obj(
+                    "provider"  -> session.providerName,
+                    "model"     -> session.modelName,
+                    "providers" -> ujson.Arr.from(psi.runtime.ProviderSelect.Names)
+                  )
+                )
+              )
+            else
+              session.setModel(name).map { _ =>
+                response(
+                  id,
+                  "set_model",
+                  success = true,
+                  data = ujson.Obj("provider" -> session.providerName, "model" -> session.modelName)
+                )
+              }
           case other =>
             Left(PsiError.Protocol(s"unknown command: $other"))
       }

@@ -60,6 +60,24 @@ class ExpandSpec extends AnyFunSuite:
       case other                        => fail(s"unexpected $other")
   }
 
+  test("bang expands command output into the prompt") {
+    val cat = ExpandCatalog(Vector.empty, Vector.empty)
+    val cwd = Files.createTempDirectory("psi-bang-")
+    cat.expand("!echo hello", cwd) match
+      case Right(text) =>
+        assert(text.contains("I ran:"))
+        assert(text.toLowerCase.contains("hello"))
+        assert(text.contains("exit:"))
+      case other => fail(s"unexpected $other")
+  }
+
+  test("silent !! is a protocol error for the expand path") {
+    val cat = ExpandCatalog(Vector.empty, Vector.empty)
+    cat.expand("!!echo hello") match
+      case Left(PsiError.Protocol(msg)) => assert(msg.contains("!!"))
+      case other                        => fail(s"unexpected $other")
+  }
+
   test("template default arguments") {
     val tmpl = PromptTemplate("sum", "summarize", "Write ${1:-7} bullets", Path.of("sum.md"))
     val cat  = ExpandCatalog(Vector.empty, Vector(tmpl))

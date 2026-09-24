@@ -12,10 +12,11 @@ import org.llm4s.toolapi.ToolRegistry
 import psi.PsiError
 import psi.graph.{ Graph, TurnGraph }
 import psi.resources.ResourceLoader
-import psi.session.{ LoadedSession, SessionStore, SessionTree }
+import psi.session.{ LoadedSession, ModelChangeEntry, SessionIds, SessionStore, SessionTree }
 import psi.tools.CodingTools
 
 import java.nio.file.Path
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 
 final case class SessionSnapshot(
@@ -33,14 +34,16 @@ final case class SessionSnapshot(
       .getOrElse("↑0 ↓0 $0.0000")
 
 final class AgentSession(
-  val client: LLMClient,
+  private var client: LLMClient,
   val tools: ToolRegistry,
   val cwd: Path,
-  val provider: ProviderConfig,
+  private var provider: ProviderConfig,
+  private var namedProvider: String,
   persist: Boolean,
-  initial: SessionState
+  initial: SessionState,
+  private val hooks: TurnGraph.ExtensionHooks = TurnGraph.ExtensionHooks.empty
 ):
-  private val agent     = new Agent(client)
+  private var agent     = new Agent(client)
   private val cancelled = new AtomicBoolean(false)
   private val running   = new AtomicBoolean(false)
   private var current   = initial
@@ -48,6 +51,7 @@ final class AgentSession(
   def session: Option[LoadedSession] = current.loaded
   def state: Option[AgentState]      = current.agent
   def modelName: String              = provider.model
+  def providerName: String           = namedProvider
   def isRunning: Boolean             = running.get()
 
   def snapshot: SessionSnapshot = SessionSnapshot(session, state, modelName, cwd)
@@ -148,7 +152,7 @@ final class AgentSession(
           }
       }
       TurnGraph
-        .compile(TurnGraph.noopCompact, act, Expand.node(cwd))
+        .compile(TurnGraph.noopCompact, act, Expand.node(cwd), hooks)
         .run(TurnGraph.TurnState(current, text, () => cancelled.get()))
         .flatMap { t =>
           current = t.session
@@ -271,19 +275,56 @@ final class AgentSession(
         }.map(Some(_))
       }
 
+  def setModel(providerName: String): PsiError.Result[Unit] =
+    val requested = providerName.trim
+    if requested.isEmpty then Left(PsiError.Config("provider name must not be empty"))
+    else if !ProviderSelect.Names.contains(requested) then
+      Left(PsiError.Config(s"Unknown provider '$requested'. Known: ${ProviderSelect.Names.mkString(", ")}"))
+    else
+      for
+        registry <- Llm4sConfig.modelRegistryService().left.map(err => PsiError.Config(err.formatted))
+        given ModelRegistryService = registry
+        nextProvider <- Llm4sConfig.provider(requested).left.map(err => PsiError.Config(err.formatted))
+        nextClient   <- LLMConnect.getClient(nextProvider).left.map(err => PsiError.Config(err.formatted))
+        _            <- persistModelChange(requested, nextProvider.model)
+      yield
+        client = nextClient
+        provider = nextProvider
+        namedProvider = requested
+        agent = new Agent(client)
+
+  private def persistModelChange(providerName: String, modelId: String): PsiError.Result[Unit] =
+    if !persist then Right(())
+    else
+      current.loaded match
+        case None => Right(())
+        case Some(loaded) =>
+          val entry = ModelChangeEntry(
+            id = SessionIds.next(),
+            parentId = loaded.lastParentId,
+            timestamp = Instant.now().toString,
+            provider = providerName,
+            modelId = modelId
+          )
+          SessionStore.append(loaded, entry).map { next =>
+            current = current.copy(loaded = Some(next))
+          }
+
 object AgentSession:
   def create(
     cwd: Path,
     persist: Boolean,
     existing: Option[LoadedSession],
-    name: Option[String]
+    name: Option[String],
+    hooks: TurnGraph.ExtensionHooks = TurnGraph.ExtensionHooks.empty
   ): PsiError.Result[AgentSession] =
     for
       registry <- Llm4sConfig.modelRegistryService().left.map(err => PsiError.Config(err.formatted))
       given ModelRegistryService = registry
-      provider <- loadProvider.left.map(err => PsiError.Config(missingProvider(err.formatted)))
-      client   <- LLMConnect.getClient(provider).left.map(err => PsiError.Config(err.formatted))
-      tools    <- CodingTools.create(cwd)
+      providerName <- ProviderSelect.name(sys.env.toMap).left.map(err => PsiError.Config(missingProvider(err)))
+      provider     <- Llm4sConfig.provider(providerName).left.map(err => PsiError.Config(missingProvider(err.formatted)))
+      client       <- LLMConnect.getClient(provider).left.map(err => PsiError.Config(err.formatted))
+      tools        <- CodingTools.create(cwd)
       session <-
         if !persist then Right(None)
         else
@@ -300,6 +341,7 @@ object AgentSession:
         tools,
         cwd,
         provider,
+        providerName,
         persist,
         SessionState(
           persist,
@@ -309,15 +351,9 @@ object AgentSession:
           steeringMode = cfg.steeringMode,
           followUpMode = cfg.followUpMode,
           thinking = cfg.thinking
-        )
+        ),
+        hooks
       )
-
-  private def loadProvider(using ModelRegistryService) =
-    ProviderSelect
-      .name(sys.env.toMap)
-      .left
-      .map(org.llm4s.error.ConfigurationError(_))
-      .flatMap(Llm4sConfig.provider)
 
   def restoreState(loaded: LoadedSession, tools: ToolRegistry): PsiError.Result[Option[AgentState]] =
     val msgs = loaded.conversation.messages

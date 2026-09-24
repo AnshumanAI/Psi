@@ -76,6 +76,7 @@ object PsiTuiUpdate:
       case "/clone"                        => Right(Msg.Submit("/clone"))
       case s if s.startsWith("/name")      => Right(Msg.Submit(s))
       case s if s.startsWith("/thinking")  => Right(Msg.Submit(s))
+      case s if s.startsWith("/model")     => Right(Msg.Submit(s))
       case "/resume"                       => Right(Msg.Submit("/resume"))
       case s if s.startsWith("/skill:")    => Right(Msg.Submit(s))
       case s if s.startsWith("/") =>
@@ -124,6 +125,22 @@ object PsiTuiUpdate:
                 l
               case None => model.session.thinking
         append(model.copy(status = s"thinking ${level.label}"), Entry(Role.Status, s"thinking ${level.label}")).tui
+      case s if s == "/model" || s.startsWith("/model ") =>
+        val arg = s.stripPrefix("/model").trim
+        if arg.isEmpty then
+          val names = psi.runtime.ProviderSelect.Names.mkString(", ")
+          append(
+            model,
+            Entry(Role.Status, s"provider ${model.session.providerName} model ${model.session.modelName}\n$names")
+          ).tui
+        else
+          model.session.setModel(arg) match
+            case Left(err) => model.copy(status = err.formatted).tui
+            case Right(_) =>
+              append(
+                model.copy(status = s"model ${model.session.modelName}"),
+                Entry(Role.Status, s"provider ${model.session.providerName} model ${model.session.modelName}")
+              ).tui
       case "/resume" =>
         model.session.listSessions match
           case Left(err) => model.copy(status = err.formatted).tui
@@ -235,8 +252,11 @@ object PsiTuiUpdate:
       |/clone    duplicate the active branch
       |/name <n> set session display name
       |/thinking [level]  show/cycle/set thinking
+      |/model [name]  list or switch provider
       |/compact [focus]  compress conversation context
       |/new      start a new session
       |/skill:name [args]  load a skill
+      |!cmd      run a command and send output to the model
+      |!!cmd     run a command without sending to the model
       |/quit     exit
       |Enter while running queues a steer; Escape aborts""".stripMargin

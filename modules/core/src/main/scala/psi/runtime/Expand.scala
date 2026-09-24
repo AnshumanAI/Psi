@@ -39,15 +39,7 @@ final case class ExpandCatalog(
   private def bang(cwd: Path, command: String): PsiError.Result[String] =
     CodingTools.run(cwd, command) match
       case Left(err) => Left(PsiError.Tool(err))
-      case Right(r) =>
-        Right(
-          s"""I ran: `${r.command}`
-             |exit: ${r.exitCode}${if r.timedOut then " (timed out)" else ""}
-             |stdout:
-             |${r.stdout}
-             |stderr:
-             |${r.stderr}""".stripMargin
-        )
+      case Right(r)  => Right(Expand.describe(r))
 
   private def splitName(rest: String): (String, String) =
     val idx = rest.indexWhere(_.isWhitespace)
@@ -55,6 +47,14 @@ final case class ExpandCatalog(
     else (rest.take(idx), rest.drop(idx + 1).trim)
 
 object Expand:
+  def describe(r: psi.tools.BashResult): String =
+    s"""I ran: `${r.command}`
+       |exit: ${r.exitCode}${if r.timedOut then " (timed out)" else ""}
+       |stdout:
+       |${r.stdout}
+       |stderr:
+       |${r.stderr}""".stripMargin
+
   def load(cwd: Path): ExpandCatalog =
     ExpandCatalog(Skills.load(cwd), PromptTemplates.load(cwd))
 
