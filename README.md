@@ -197,6 +197,11 @@ sbt "psi-cli/run"
 - `--session` load a session file path or id
 - `--fork` fork a session file path or id into a new session
 
+In `--rpc` mode, prompts run in the background while Psi continues reading JSONL
+commands. Prompt events stream as they occur and the prompt response is emitted
+when the turn finishes, so `abort`, `steer`, and `follow_up` can be sent while a
+turn is active.
+
 ## Layout
 
 - `modules/core` — tools, JSONL sessions, `AgentSession`, print/RPC

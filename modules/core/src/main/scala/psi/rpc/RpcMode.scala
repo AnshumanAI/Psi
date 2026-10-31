@@ -3,29 +3,106 @@ package psi.rpc
 import org.llm4s.agent.streaming.AgentEvent
 import org.llm4s.llmconnect.model.{ AssistantMessage, ToolMessage, UserMessage }
 import psi.PsiError
-import psi.runtime.AgentSession
+import psi.runtime.{ AgentSession, RpcSession }
 
-import java.io.{ BufferedReader, InputStreamReader }
+import java.io.{ BufferedReader, InputStreamReader, PrintStream }
+import java.util.concurrent.{ CountDownLatch, ExecutorService, Executors, TimeUnit }
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.Try
 
 object RpcMode:
   def run(session: AgentSession): PsiError.Result[Unit] =
-    val in  = new BufferedReader(new InputStreamReader(System.in))
-    val out = System.out
-    var running = true
-    while running do
-      val line = in.readLine()
-      if line == null then running = false
-      else if line.trim.nonEmpty then
-        handle(session, line.trim) match
-          case Left(err) =>
-            out.println(ujson.write(ujson.Obj("type" -> "response", "success" -> false, "error" -> err.formatted)))
-          case Right(json) =>
-            out.println(json)
-        out.flush()
-    Right(())
+    runInternal(session, new BufferedReader(new InputStreamReader(System.in)), System.out)
+
+  private[psi] def run(session: RpcSession, in: BufferedReader, out: PrintStream): PsiError.Result[Unit] =
+    runInternal(session, in, out)
+
+  private def runInternal(session: RpcSession, in: BufferedReader, out: PrintStream): PsiError.Result[Unit] =
+    val executor = Executors.newSingleThreadExecutor()
+    val promptActive = new AtomicBoolean(false)
+    val outputLock = new AnyRef
+    val emit: String => Unit = json => outputLock.synchronized {
+      out.println(json)
+      out.flush()
+    }
+    try
+      var reading = true
+      while reading do
+        val line = in.readLine()
+        if line == null then reading = false
+        else if line.trim.nonEmpty then dispatch(session, line.trim, promptActive, executor, emit)
+      executor.shutdown()
+      executor.awaitTermination(Long.MaxValue, TimeUnit.NANOSECONDS)
+      Right(())
+    catch
+      case _: InterruptedException =>
+        executor.shutdownNow()
+        Thread.currentThread().interrupt()
+        Left(PsiError.Cancelled("RPC loop interrupted"))
+      case ex: Exception =>
+        executor.shutdownNow()
+        Left(PsiError.fromThrowable("RPC loop failed", ex))
+    finally
+      if !executor.isShutdown then executor.shutdownNow()
+
+  private def dispatch(
+    session: RpcSession,
+    line: String,
+    promptActive: AtomicBoolean,
+    executor: ExecutorService,
+    emit: String => Unit
+  ): Unit =
+    Try(ujson.read(line)).toEither match
+      case Left(ex) => emit(errorResponse(PsiError.Protocol(s"invalid json: ${ex.getMessage}")))
+      case Right(json) =>
+        val obj = json.obj
+        obj.get("type").flatMap(_.strOpt).getOrElse("") match
+          case "prompt" if promptActive.get() =>
+            queuePrompt(session, obj) match
+              case Left(err)    => emit(errorResponse(err))
+              case Right(reply) => emit(reply)
+          case "prompt" if promptActive.compareAndSet(false, true) =>
+            val started = new CountDownLatch(1)
+            try
+              executor.execute(() => {
+                try
+                  handleWith(session, line, emit, () => started.countDown()) match
+                    case Left(err)    => emit(errorResponse(err))
+                    case Right(reply) => emit(reply)
+                finally
+                  started.countDown()
+                  promptActive.set(false)
+              })
+              started.await()
+            catch
+              case ex: InterruptedException =>
+                promptActive.set(false)
+                Thread.currentThread().interrupt()
+                throw ex
+              case ex: Exception =>
+                promptActive.set(false)
+                emit(errorResponse(PsiError.fromThrowable("failed to start prompt", ex)))
+          case "prompt" =>
+            queuePrompt(session, obj) match
+              case Left(err)    => emit(errorResponse(err))
+              case Right(reply) => emit(reply)
+          case _ =>
+            handleWith(session, line, emit) match
+              case Left(err)    => emit(errorResponse(err))
+              case Right(reply) => emit(reply)
 
   def handle(session: AgentSession, line: String): PsiError.Result[String] =
+    handleWith(session, line, System.out.println)
+
+  private[psi] def handle(session: RpcSession, line: String): PsiError.Result[String] =
+    handleWith(session, line, System.out.println)
+
+  private def handleWith(
+    session: RpcSession,
+    line: String,
+    emit: String => Unit,
+    onPromptStarted: () => Unit = () => ()
+  ): PsiError.Result[String] =
     Try(ujson.read(line)).toEither.left
       .map(ex => PsiError.Protocol(s"invalid json: ${ex.getMessage}"))
       .flatMap { json =>
@@ -35,15 +112,13 @@ object RpcMode:
         tpe match
           case "prompt" =>
             val message = obj.get("message").flatMap(_.strOpt).getOrElse("")
-            val behavior = obj.get("streamingBehavior").flatMap(_.strOpt)
             val queued =
               if session.isRunning then
-                behavior match
-                  case Some("steer")    => session.steer(message).map(_ => response(id, "prompt", success = true))
-                  case Some("followUp") => session.followUp(message).map(_ => response(id, "prompt", success = true))
-                  case _ =>
-                    Left(PsiError.Protocol("agent is running; set streamingBehavior to steer or followUp"))
-              else session.prompt(message, rpcEvents(id)).map(_ => response(id, "prompt", success = true))
+                queuePrompt(session, obj)
+              else
+                session
+                  .promptWithStarted(message, rpcEvents(id, emit), onPromptStarted)
+                  .map(_ => response(id, "prompt", success = true))
             queued
           case "steer" =>
             val message = obj.get("message").flatMap(_.strOpt).getOrElse("")
@@ -136,7 +211,18 @@ object RpcMode:
             Left(PsiError.Protocol(s"unknown command: $other"))
       }
 
-  private def rpcEvents(id: Option[String])(ev: AgentEvent): Unit =
+  private def queuePrompt(session: RpcSession, obj: collection.Map[String, ujson.Value]): PsiError.Result[String] =
+    val id = obj.get("id").flatMap(_.strOpt)
+    val message = obj.get("message").flatMap(_.strOpt).getOrElse("")
+    obj.get("streamingBehavior").flatMap(_.strOpt) match
+      case Some("steer")    => session.steer(message).map(_ => response(id, "prompt", success = true))
+      case Some("followUp") => session.followUp(message).map(_ => response(id, "prompt", success = true))
+      case _ => Left(PsiError.Protocol("agent is running; set streamingBehavior to steer or followUp"))
+
+  private def errorResponse(error: PsiError): String =
+    ujson.write(ujson.Obj("type" -> "response", "success" -> false, "error" -> error.formatted))
+
+  private def rpcEvents(id: Option[String], emit: String => Unit)(ev: AgentEvent): Unit =
     val payload = ujson.Obj(
       "type"  -> "event",
       "event" -> ev.getClass.getSimpleName
@@ -149,8 +235,7 @@ object RpcMode:
         payload("toolName") = name
         payload("args") = args
       case _ => ()
-    System.out.println(ujson.write(payload))
-    System.out.flush()
+    emit(ujson.write(payload))
 
   private def response(id: Option[String], command: String, success: Boolean, data: ujson.Value = ujson.Null): String =
     val obj = ujson.Obj(

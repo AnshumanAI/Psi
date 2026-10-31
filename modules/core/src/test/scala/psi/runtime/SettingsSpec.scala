@@ -26,6 +26,17 @@ class SettingsSpec extends AnyFunSuite:
     assert(s.followUpMode == QueueMode.OneAtATime)
   }
 
+  test("project settings that omit queue modes inherit the global values") {
+    val home = Files.createTempDirectory("psi-settings-home-")
+    val cwd = Files.createTempDirectory("psi-settings-project-")
+    val global = home.resolve("settings.json")
+    Files.writeString(global, """{"steeringMode":"all","followUpMode":"all"}""", StandardCharsets.UTF_8)
+
+    val loaded = Settings.load(cwd, global)
+    assert(loaded.steeringMode == QueueMode.All)
+    assert(loaded.followUpMode == QueueMode.All)
+  }
+
   test("ThinkingLevel cycles") {
     assert(ThinkingLevel.Off.next == ThinkingLevel.Minimal)
     assert(ThinkingLevel.fromString("xhigh").contains(ThinkingLevel.XHigh))

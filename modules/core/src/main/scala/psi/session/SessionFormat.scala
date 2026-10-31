@@ -88,6 +88,14 @@ final case class LabelEntry(
 ) extends SessionEntry:
   def tpe: String = "label"
 
+final case class UnknownEntry(
+  id: String,
+  parentId: Option[String],
+  timestamp: String,
+  tpe: String,
+  raw: ujson.Value
+) extends SessionEntry
+
 object SessionIds:
   def next(): String =
     f"${Random.nextInt(0x10000000)}%08x"
@@ -105,7 +113,11 @@ object SessionCodec:
     header.parentSession.foreach(p => obj("parentSession") = p)
     ujson.write(obj)
 
-  def writeEntry(entry: SessionEntry): String =
+  def writeEntry(entry: SessionEntry): String = entry match
+    case unknown: UnknownEntry => ujson.write(unknown.raw)
+    case known                 => writeKnownEntry(known)
+
+  private def writeKnownEntry(entry: SessionEntry): String =
     val obj = ujson.Obj(
       "type"      -> entry.tpe,
       "id"        -> entry.id,
@@ -136,9 +148,11 @@ object SessionCodec:
     try
       val obj = ujson.read(line).obj
       if obj.get("type").flatMap(_.strOpt).contains("session") then
-        Right(
+        val version = obj("version").num.toInt
+        if version <= 0 then Left(s"unsupported session version: $version")
+        else Right(
           SessionHeader(
-            version = obj("version").num.toInt,
+            version = version,
             id = obj("id").str,
             timestamp = obj("timestamp").str,
             cwd = obj("cwd").str,
@@ -150,12 +164,68 @@ object SessionCodec:
     catch case ex: Exception => Left(ex.getMessage)
 
   def readEntry(line: String): Either[String, SessionEntry] =
+    readEntry(line, SessionHeader.CurrentVersion)
+
+  def readEntry(line: String, version: Int): Either[String, SessionEntry] =
     try
-      val obj       = ujson.read(line).obj
+      val raw       = ujson.read(line)
+      val obj       = raw.obj
       val id        = obj("id").str
       val parentId  = strOpt(obj, "parentId")
       val timestamp = obj("timestamp").str
-      obj("type").str match
+      val tpe       = obj("type").str
+      if version <= 0 then Left(s"unsupported session version: $version")
+      else if !KnownEntryTypes.contains(tpe) then Right(UnknownEntry(id, parentId, timestamp, tpe, raw))
+      else
+        version match
+          case 1 => readEntryV1(tpe, obj, id, parentId, timestamp)
+          case 2 => readEntryV2(tpe, obj, id, parentId, timestamp)
+          case _ => readEntryV3(tpe, obj, id, parentId, timestamp)
+    catch case ex: Exception => Left(ex.getMessage)
+
+  private val KnownEntryTypes = Set(
+    "message",
+    "compaction",
+    "branch_summary",
+    "model_change",
+    "thinking_level_change",
+    "label"
+  )
+
+  // Versions 1 and 2 have the same known entry shapes as version 3. Keep
+  // separate dispatch points so a future format change can branch by version.
+  private def readEntryV1(
+    tpe: String,
+    obj: collection.Map[String, ujson.Value],
+    id: String,
+    parentId: Option[String],
+    timestamp: String
+  ): Either[String, SessionEntry] = readKnownEntry(tpe, obj, id, parentId, timestamp)
+
+  private def readEntryV2(
+    tpe: String,
+    obj: collection.Map[String, ujson.Value],
+    id: String,
+    parentId: Option[String],
+    timestamp: String
+  ): Either[String, SessionEntry] = readKnownEntry(tpe, obj, id, parentId, timestamp)
+
+  private def readEntryV3(
+    tpe: String,
+    obj: collection.Map[String, ujson.Value],
+    id: String,
+    parentId: Option[String],
+    timestamp: String
+  ): Either[String, SessionEntry] = readKnownEntry(tpe, obj, id, parentId, timestamp)
+
+  private def readKnownEntry(
+    tpe: String,
+    obj: collection.Map[String, ujson.Value],
+    id: String,
+    parentId: Option[String],
+    timestamp: String
+  ): Either[String, SessionEntry] =
+      tpe match
         case "message" =>
           Right(MessageEntry(id, parentId, timestamp, read[Message](obj("message"))))
         case "compaction" =>
@@ -177,8 +247,7 @@ object SessionCodec:
           Right(ThinkingLevelChangeEntry(id, parentId, timestamp, obj("thinkingLevel").str))
         case "label" =>
           Right(LabelEntry(id, parentId, timestamp, obj("targetId").str, obj("label").str))
-        case other => Left(s"unsupported entry type: $other")
-    catch case ex: Exception => Left(ex.getMessage)
+        case _ => Left("unknown entry type")
 
   private def strOpt(obj: collection.Map[String, ujson.Value], key: String): Option[String] =
     obj.get(key).flatMap(_.strOpt)

@@ -33,6 +33,29 @@ final case class SessionSnapshot(
       }
       .getOrElse("↑0 ↓0 $0.0000")
 
+private[psi] trait RpcSession:
+  def isRunning: Boolean
+  private[psi] def promptWithStarted(
+    text: String,
+    onEvent: AgentEvent => Unit,
+    onStarted: () => Unit
+  ): PsiError.Result[AgentState]
+  def steer(text: String): PsiError.Result[Unit]
+  def followUp(text: String): PsiError.Result[Unit]
+  def clearQueue(): (Vector[String], Vector[String])
+  def snapshot: SessionSnapshot
+  def modelName: String
+  def providerName: String
+  def thinking: ThinkingLevel
+  def state: Option[AgentState]
+  def compact(focus: Option[String] = None): PsiError.Result[AgentState]
+  def newSession(name: Option[String]): PsiError.Result[Unit]
+  def abort(): Unit
+  def setThinking(level: ThinkingLevel): Unit
+  def cycleThinking: ThinkingLevel
+  def setLeaf(id: String): PsiError.Result[Unit]
+  def setModel(providerName: String): PsiError.Result[Unit]
+
 final class AgentSession(
   private var client: LLMClient,
   val tools: ToolRegistry,
@@ -42,142 +65,201 @@ final class AgentSession(
   persist: Boolean,
   initial: SessionState,
   private val hooks: TurnGraph.ExtensionHooks = TurnGraph.ExtensionHooks.empty
-):
+) extends RpcSession:
   private var agent     = new Agent(client)
   private val cancelled = new AtomicBoolean(false)
   private val running   = new AtomicBoolean(false)
+  private val lifecycleLock = new AnyRef
+  private val stateLock = new AnyRef
   private var current   = initial
 
-  def session: Option[LoadedSession] = current.loaded
-  def state: Option[AgentState]      = current.agent
+  private def readCurrent[A](f: SessionState => A): A = stateLock.synchronized(f(current))
+
+  private def updateCurrent(f: SessionState => SessionState): Unit = stateLock.synchronized {
+    current = f(current)
+  }
+
+  private def modifyCurrent[A](f: SessionState => (SessionState, A)): A = stateLock.synchronized {
+    val (next, value) = f(current)
+    current = next
+    value
+  }
+
+  private def updateCurrentResult(f: SessionState => PsiError.Result[SessionState]): PsiError.Result[Unit] =
+    stateLock.synchronized {
+      f(current).map { next => current = next }
+    }
+
+  private def whileIdle[A](operation: String)(action: => PsiError.Result[A]): PsiError.Result[A] =
+    lifecycleLock.synchronized {
+      if running.get() then Left(PsiError.Protocol(s"cannot $operation while agent is running"))
+      else action
+    }
+
+  def session: Option[LoadedSession] = readCurrent(_.loaded)
+  def state: Option[AgentState]      = readCurrent(_.agent)
   def modelName: String              = provider.model
   def providerName: String           = namedProvider
   def isRunning: Boolean             = running.get()
 
-  def snapshot: SessionSnapshot = SessionSnapshot(session, state, modelName, cwd)
+  def snapshot: SessionSnapshot = readCurrent(s => SessionSnapshot(s.loaded, s.agent, modelName, cwd))
 
-  def abort(): Unit = cancelled.set(true)
+  def abort(): Unit = lifecycleLock.synchronized {
+    if running.get() then cancelled.set(true)
+  }
 
   def steer(text: String): PsiError.Result[Unit] =
     val q = text.trim
     if q.isEmpty then Left(PsiError.Protocol("empty prompt"))
     else
-      current = current.enqueueSteer(q)
+      updateCurrent(_.enqueueSteer(q))
       Right(())
 
   def followUp(text: String): PsiError.Result[Unit] =
     val q = text.trim
     if q.isEmpty then Left(PsiError.Protocol("empty prompt"))
     else
-      current = current.enqueueFollowUp(q)
+      updateCurrent(_.enqueueFollowUp(q))
       Right(())
 
   def clearQueue(): (Vector[String], Vector[String]) =
-    val steering = current.steering
-    val follow   = current.followUp
-    current = current.clearQueue
-    (steering, follow)
+    modifyCurrent { state =>
+      (state.clearQueue, (state.steering, state.followUp))
+    }
 
-  def thinking: ThinkingLevel = current.thinking
+  def thinking: ThinkingLevel = readCurrent(_.thinking)
 
   def setThinking(level: ThinkingLevel): Unit =
-    current = current.copy(thinking = level)
+    updateCurrent(_.copy(thinking = level))
 
   def cycleThinking: ThinkingLevel =
-    val next = current.thinking.next
+    val next = thinking.next
     setThinking(next)
     next
 
   def treeText: String =
-    current.loaded match
+    readCurrent(_.loaded) match
       case None    => "(no session)"
       case Some(l) => SessionTree.render(l.entries, l.leafId)
 
   def rename(name: String): PsiError.Result[Unit] =
     val trimmed = name.trim
     if trimmed.isEmpty then Left(PsiError.Session("name must not be empty"))
-    else
-      current.loaded match
-        case None => Left(PsiError.Session("no session to name"))
-        case Some(l) =>
-          current = current.copy(loaded = Some(l.copy(header = l.header.copy(name = Some(trimmed)))))
-          Right(())
+    else whileIdle("rename the session") {
+      updateCurrentResult { state =>
+        state.loaded match
+          case None    => Left(PsiError.Session("no session to name"))
+          case Some(l) => Right(state.copy(loaded = Some(l.copy(header = l.header.copy(name = Some(trimmed))))))
+      }
+    }
 
   def listSessions: PsiError.Result[Vector[LoadedSession]] =
     SessionStore.list(cwd)
 
   def setLeaf(id: String): PsiError.Result[Unit] =
-    SessionOps.setLeaf(id).run(current).flatMap { s =>
-      s.loaded match
-        case None =>
-          current = s
-          Right(())
-        case Some(loaded) =>
-          AgentSession.restoreState(loaded, tools).map { st =>
-            current = s.copy(agent = st)
-          }
+    whileIdle("change the active session branch") {
+      updateCurrentResult(state => SessionOps.setLeaf(id).run(state).flatMap(restoreAgentState))
     }
 
   def fork(atLeaf: Option[String], name: Option[String]): PsiError.Result[Unit] =
-    SessionOps.fork(atLeaf, name).run(current).flatMap(adopt)
+    whileIdle("fork the session") {
+      updateCurrentResult(state => SessionOps.fork(atLeaf, name).run(state).flatMap(restoreAgentState))
+    }
 
   def cloneBranch(name: Option[String]): PsiError.Result[Unit] =
-    SessionOps.cloneBranch(name).run(current).flatMap(adopt)
+    whileIdle("clone the session branch") {
+      updateCurrentResult(state => SessionOps.cloneBranch(name).run(state).flatMap(restoreAgentState))
+    }
 
-  private def adopt(s: SessionState): PsiError.Result[Unit] =
+  private def restoreAgentState(s: SessionState): PsiError.Result[SessionState] =
     s.loaded match
-      case None =>
-        current = s
-        Right(())
-      case Some(loaded) =>
-        AgentSession.restoreState(loaded, tools).map { st =>
-          current = s.copy(agent = st)
-        }
+      case None          => Right(s)
+      case Some(loaded) => AgentSession.restoreState(loaded, tools).map(st => s.copy(agent = st))
 
   def prompt(text: String, onEvent: AgentEvent => Unit = _ => ()): PsiError.Result[AgentState] =
-    cancelled.set(false)
-    running.set(true)
-    try
-      val act: Graph.Node[TurnGraph.TurnState] = Graph.node { t =>
-        if t.cancelled() then Left(PsiError.Cancelled())
-        else
-          runTurn(t.session, t.input, onEvent).map { s =>
-            val live = current
-            t.copy(
-              session = s.copy(
-                steering = s.steering ++ live.steering.diff(s.steering),
-                followUp = s.followUp ++ live.followUp.diff(s.followUp)
+    promptWithStarted(text, onEvent, () => ())
+
+  override private[psi] def promptWithStarted(
+    text: String,
+    onEvent: AgentEvent => Unit,
+    onStarted: () => Unit
+  ): PsiError.Result[AgentState] =
+    val started = lifecycleLock.synchronized {
+      if running.get() then false
+      else
+        cancelled.set(false)
+        running.set(true)
+        true
+    }
+    if !started then Left(PsiError.Protocol("agent is already running"))
+    else
+      try
+        onStarted()
+        val initialState = readCurrent(identity)
+        var observedSteering = initialState.steering
+        var observedFollowUp = initialState.followUp
+        val act: Graph.Node[TurnGraph.TurnState] = Graph.node { t =>
+          if t.cancelled() then Left(PsiError.Cancelled())
+          else
+            runTurn(t.session, t.input, onEvent).map { s =>
+              val live = readCurrent(identity)
+              val newSteering = live.steering.drop(observedSteering.size)
+              val newFollowUp = live.followUp.drop(observedFollowUp.size)
+              observedSteering = live.steering
+              observedFollowUp = live.followUp
+              t.copy(
+                session = s.copy(
+                  steering = s.steering ++ newSteering,
+                  followUp = s.followUp ++ newFollowUp,
+                  steeringMode = live.steeringMode,
+                  followUpMode = live.followUpMode,
+                  thinking = live.thinking
+                )
               )
-            )
+            }
           }
-      }
-      TurnGraph
-        .compile(TurnGraph.noopCompact, act, Expand.node(cwd), hooks)
-        .run(TurnGraph.TurnState(current, text, () => cancelled.get()))
-        .flatMap { t =>
-          current = t.session
-          t.session.agent.toRight(PsiError.Session("turn produced no agent state"))
-        }
-    finally running.set(false)
+        TurnGraph
+          .compile(TurnGraph.noopCompact, act, Expand.node(cwd), hooks)
+          .run(TurnGraph.TurnState(initialState, text, () => cancelled.get()))
+          .flatMap { t =>
+            updateCurrent { live =>
+              val lateSteering = live.steering.drop(observedSteering.size)
+              val lateFollowUp = live.followUp.drop(observedFollowUp.size)
+              t.session.copy(
+                steering = t.session.steering ++ lateSteering,
+                followUp = t.session.followUp ++ lateFollowUp,
+                steeringMode = live.steeringMode,
+                followUpMode = live.followUpMode,
+                thinking = live.thinking
+              )
+            }
+            t.session.agent.toRight(PsiError.Session("turn produced no agent state"))
+          }
+      finally lifecycleLock.synchronized { running.set(false) }
 
   def compact(focus: Option[String] = None): PsiError.Result[AgentState] =
-    current.loaded match
+    whileIdle("compact the session") {
+      compactIdle(focus)
+    }
+
+  private def compactIdle(focus: Option[String]): PsiError.Result[AgentState] =
+    readCurrent(_.loaded) match
       case None =>
-        current.agent match
+        readCurrent(_.agent) match
           case None => Left(PsiError.Session("no conversation to compact"))
           case Some(a) =>
             val msgs = a.conversation.messages
             if msgs.size < 2 then Left(PsiError.Session("not enough messages to compact"))
             else
               val next = a.copy(conversation = Conversation(msgs.takeRight(4)))
-              current = current.copy(agent = Some(next))
+              updateCurrent(_.copy(agent = Some(next)))
               Right(next)
       case Some(loaded) =>
         Compaction
           .run(loaded, (discarded, f) => Right(Compaction.fallbackSummary(discarded, f)), focus)
           .flatMap { next =>
             AgentSession.restoreState(next, tools).map { st =>
-              current = current.copy(loaded = Some(next), agent = st)
+              updateCurrent(_.copy(loaded = Some(next), agent = st))
               st.getOrElse(
                 AgentState(
                   conversation = next.conversation,
@@ -195,13 +277,15 @@ final class AgentSession(
     })
 
   def newSession(name: Option[String]): PsiError.Result[Unit] =
-    if persist then
-      SessionStore.create(cwd, name).map { s =>
-        current = current.copy(loaded = Some(s), agent = None, steering = Vector.empty, followUp = Vector.empty)
-      }
-    else
-      current = current.copy(loaded = None, agent = None, steering = Vector.empty, followUp = Vector.empty)
-      Right(())
+    whileIdle("start a new session") {
+      if persist then
+        SessionStore.create(cwd, name).map { s =>
+          updateCurrent(_.copy(loaded = Some(s), agent = None, steering = Vector.empty, followUp = Vector.empty))
+        }
+      else
+        updateCurrent(_.copy(loaded = None, agent = None, steering = Vector.empty, followUp = Vector.empty))
+        Right(())
+    }
 
   private def runTurn(
     before: SessionState,
@@ -210,9 +294,7 @@ final class AgentSession(
   ): PsiError.Result[SessionState] =
     val addition = ResourceLoader.systemAddition(cwd)
     val prior =
-      before.agent
-        .map(_.copy(conversation = before.conversation))
-        .orElse {
+      before.agent.orElse {
           val msgs = before.conversation.messages
           if msgs.isEmpty then None
           else
@@ -276,27 +358,29 @@ final class AgentSession(
       }
 
   def setModel(providerName: String): PsiError.Result[Unit] =
-    val requested = providerName.trim
-    if requested.isEmpty then Left(PsiError.Config("provider name must not be empty"))
-    else if !ProviderSelect.Names.contains(requested) then
-      Left(PsiError.Config(s"Unknown provider '$requested'. Known: ${ProviderSelect.Names.mkString(", ")}"))
-    else
-      for
-        registry <- Llm4sConfig.modelRegistryService().left.map(err => PsiError.Config(err.formatted))
-        given ModelRegistryService = registry
-        nextProvider <- Llm4sConfig.provider(requested).left.map(err => PsiError.Config(err.formatted))
-        nextClient   <- LLMConnect.getClient(nextProvider).left.map(err => PsiError.Config(err.formatted))
-        _            <- persistModelChange(requested, nextProvider.model)
-      yield
-        client = nextClient
-        provider = nextProvider
-        namedProvider = requested
-        agent = new Agent(client)
+    whileIdle("change the model") {
+      val requested = providerName.trim
+      if requested.isEmpty then Left(PsiError.Config("provider name must not be empty"))
+      else if !ProviderSelect.Names.contains(requested) then
+        Left(PsiError.Config(s"Unknown provider '$requested'. Known: ${ProviderSelect.Names.mkString(", ")}"))
+      else
+        for
+          registry <- Llm4sConfig.modelRegistryService().left.map(err => PsiError.Config(err.formatted))
+          given ModelRegistryService = registry
+          nextProvider <- Llm4sConfig.provider(requested).left.map(err => PsiError.Config(err.formatted))
+          nextClient   <- LLMConnect.getClient(nextProvider).left.map(err => PsiError.Config(err.formatted))
+          _            <- persistModelChange(requested, nextProvider.model)
+        yield
+          client = nextClient
+          provider = nextProvider
+          namedProvider = requested
+          agent = new Agent(client)
+    }
 
   private def persistModelChange(providerName: String, modelId: String): PsiError.Result[Unit] =
     if !persist then Right(())
     else
-      current.loaded match
+      readCurrent(_.loaded) match
         case None => Right(())
         case Some(loaded) =>
           val entry = ModelChangeEntry(
@@ -307,7 +391,7 @@ final class AgentSession(
             modelId = modelId
           )
           SessionStore.append(loaded, entry).map { next =>
-            current = current.copy(loaded = Some(next))
+            updateCurrent(_.copy(loaded = Some(next)))
           }
 
 object AgentSession:

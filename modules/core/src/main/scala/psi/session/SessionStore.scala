@@ -4,7 +4,9 @@ import org.llm4s.llmconnect.model.{ Conversation, Message, SystemMessage }
 import psi.PsiError
 
 import java.nio.charset.StandardCharsets
-import java.nio.file.{ Files, Path, StandardOpenOption }
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.{ Files, Path, StandardCopyOption, StandardOpenOption }
 import java.time.{ Instant, LocalDateTime, ZoneOffset }
 import java.time.format.DateTimeFormatter
 import scala.jdk.CollectionConverters.*
@@ -39,23 +41,15 @@ object SessionStore:
 
   def create(cwd: Path, name: Option[String]): PsiError.Result[LoadedSession] =
     Try {
-      val dir    = dirFor(cwd)
-      Files.createDirectories(dir)
-      val stamp  = LocalDateTime.now(ZoneOffset.UTC).format(stampFmt)
-      val path   = dir.resolve(s"${stamp}_${java.util.UUID.randomUUID().toString.take(8)}.jsonl")
+      val path   = newSessionPath(cwd)
       val header = SessionHeader.create(cwd.toAbsolutePath.normalize().toString, name)
-      Files.writeString(path, SessionCodec.writeHeader(header) + System.lineSeparator(), StandardCharsets.UTF_8)
+      writeSynced(path, SessionCodec.writeHeader(header) + System.lineSeparator(), createNew = true)
       LoadedSession(path, header, Vector.empty, None)
     }.toEither.left.map(ex => PsiError.fromThrowable("failed to create session", ex))
 
   def append(session: LoadedSession, entry: SessionEntry): PsiError.Result[LoadedSession] =
     Try {
-      Files.writeString(
-        session.path,
-        SessionCodec.writeEntry(entry) + System.lineSeparator(),
-        StandardCharsets.UTF_8,
-        StandardOpenOption.APPEND
-      )
+      appendSynced(session.path, SessionCodec.writeEntry(entry) + System.lineSeparator())
       session.copy(entries = session.entries :+ entry, leafId = Some(entry.id))
     }.toEither.left.map(ex => PsiError.fromThrowable("failed to append session entry", ex))
 
@@ -80,7 +74,7 @@ object SessionStore:
             entries <- nonEmpty.tail.foldLeft[PsiError.Result[Vector[SessionEntry]]](Right(Vector.empty)) {
               case (acc, line) =>
                 acc.flatMap { xs =>
-                  SessionCodec.readEntry(line).left.map(PsiError.Session.apply).map(xs :+ _)
+                  SessionCodec.readEntry(line, header.version).left.map(PsiError.Session.apply).map(xs :+ _)
                 }
             }
           yield LoadedSession(path, header, entries, entries.lastOption.map(_.id))
@@ -130,32 +124,52 @@ object SessionStore:
     atLeaf: Option[String],
     name: Option[String]
   ): PsiError.Result[LoadedSession] =
-    val leaf    = atLeaf.orElse(from.leafId)
-    val copied  = SessionTree.pathTo(from.entries, leaf)
-    val created = create(cwd, name).map { blank =>
-      blank.copy(header = blank.header.copy(parentSession = Some(from.path.toString)))
-    }
-    created.flatMap { blank =>
-      Try {
-        Files.writeString(
-          blank.path,
-          SessionCodec.writeHeader(blank.header.copy(parentSession = Some(from.path.toString))) +
-            System.lineSeparator(),
-          StandardCharsets.UTF_8
-        )
-      }.toEither.left
-        .map(ex => PsiError.fromThrowable("failed to rewrite forked header", ex))
-        .flatMap { _ =>
-          copied.foldLeft[PsiError.Result[LoadedSession]](
-            Right(blank.copy(header = blank.header.copy(parentSession = Some(from.path.toString))))
-          ) { (acc, entry) =>
-            acc.flatMap(append(_, entry))
-          }
-        }
-    }
+    Try {
+      val copied = SessionTree.pathTo(from.entries, atLeaf.orElse(from.leafId))
+      val path   = newSessionPath(cwd)
+      val header = SessionHeader.create(
+        cwd.toAbsolutePath.normalize().toString,
+        name,
+        Some(from.path.toString)
+      )
+      val temp = Files.createTempFile(path.getParent, ".psi-fork-", ".tmp")
+      try
+        val contents =
+          (SessionCodec.writeHeader(header) +: copied.map(SessionCodec.writeEntry)).mkString(System.lineSeparator()) +
+            System.lineSeparator()
+        writeSynced(temp, contents, createNew = false)
+        Files.move(temp, path, StandardCopyOption.ATOMIC_MOVE)
+        LoadedSession(path, header, copied, copied.lastOption.map(_.id))
+      finally Files.deleteIfExists(temp)
+    }.toEither.left.map(ex => PsiError.fromThrowable("failed to create forked session", ex))
 
   def cloneBranch(from: LoadedSession, cwd: Path, name: Option[String]): PsiError.Result[LoadedSession] =
     fork(from, cwd, from.leafId, name)
 
   def conversationWithoutSystem(conversation: Conversation): Conversation =
     Conversation(conversation.messages.filterNot(_.isInstanceOf[SystemMessage]))
+
+  private def newSessionPath(cwd: Path): Path =
+    val dir = dirFor(cwd)
+    Files.createDirectories(dir)
+    val stamp = LocalDateTime.now(ZoneOffset.UTC).format(stampFmt)
+    dir.resolve(s"${stamp}_${java.util.UUID.randomUUID().toString.take(8)}.jsonl")
+
+  private def appendSynced(path: Path, content: String): Unit =
+    val channel = FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.APPEND)
+    try
+      val buffer = ByteBuffer.wrap(content.getBytes(StandardCharsets.UTF_8))
+      while buffer.hasRemaining do channel.write(buffer)
+      channel.force(true)
+    finally channel.close()
+
+  private def writeSynced(path: Path, content: String, createNew: Boolean): Unit =
+    val options =
+      if createNew then Array(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, StandardOpenOption.SYNC)
+      else Array(StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE, StandardOpenOption.SYNC)
+    val channel = FileChannel.open(path, options*)
+    try
+      val buffer = ByteBuffer.wrap(content.getBytes(StandardCharsets.UTF_8))
+      while buffer.hasRemaining do channel.write(buffer)
+      channel.force(true)
+    finally channel.close()

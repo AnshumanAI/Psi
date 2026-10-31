@@ -63,6 +63,34 @@ class SessionCodecSpec extends AnyFunSuite:
       case other => fail(s"unexpected $other")
   }
 
+  test("unknown future entries are preserved when reading a newer session") {
+    val raw = ujson.read(
+      """{"type":"future_event","id":"f1","parentId":null,"timestamp":"2026-01-01T00:00:00Z","payload":{"value":7}}"""
+    )
+    val parsed = SessionCodec.readEntry(ujson.write(raw), version = 4).fold(fail(_), identity)
+    parsed match
+      case unknown: UnknownEntry =>
+        assert(unknown.tpe == "future_event")
+        assert(ujson.read(SessionCodec.writeEntry(unknown)) == raw)
+      case other => fail(s"unexpected $other")
+  }
+
+  test("session loading keeps known entries around an unknown entry") {
+    val cwd = Files.createTempDirectory("psi-future-session-")
+    val path = cwd.resolve("future.jsonl")
+    val header = SessionHeader.create(cwd.toString, None).copy(version = 4)
+    val first = MessageEntry("u1", None, "2026-01-01T00:00:00Z", UserMessage("before"))
+    val future =
+      """{"type":"future_event","id":"f1","parentId":"u1","timestamp":"2026-01-01T00:00:01Z","payload":{"value":7}}"""
+    val last = MessageEntry("u2", Some("f1"), "2026-01-01T00:00:02Z", UserMessage("after"))
+    val lines = Vector(SessionCodec.writeHeader(header), SessionCodec.writeEntry(first), future, SessionCodec.writeEntry(last))
+    Files.writeString(path, lines.mkString(System.lineSeparator()) + System.lineSeparator())
+
+    val loaded = SessionStore.load(path).fold(err => fail(err.formatted), identity)
+    assert(loaded.entries.map(_.id) == Vector("u1", "f1", "u2"))
+    assert(loaded.conversation.messages.map(_.content) == Seq("before", "after"))
+  }
+
   test("session store create load append") {
     val cwd = Files.createTempDirectory("psi-session-")
     val created = SessionStore.create(cwd, Some("t")).fold(err => fail(err.formatted), identity)
@@ -70,4 +98,16 @@ class SessionCodecSpec extends AnyFunSuite:
     val loaded  = SessionStore.load(withMsg.path).fold(err => fail(err.formatted), identity)
     assert(loaded.header.name.contains("t"))
     assert(loaded.conversation.messages.map(_.content) == Seq("hi"))
+  }
+
+  test("fork is fully readable and records its parent session") {
+    val cwd = Files.createTempDirectory("psi-fork-")
+    val created = SessionStore.create(cwd, Some("source")).fold(err => fail(err.formatted), identity)
+    val withMessage = SessionStore.appendMessage(created, UserMessage("hello")).fold(err => fail(err.formatted), identity)
+
+    val forked = SessionStore.fork(withMessage, cwd, None, Some("fork")).fold(err => fail(err.formatted), identity)
+    val loaded = SessionStore.load(forked.path).fold(err => fail(err.formatted), identity)
+
+    assert(loaded.header.parentSession.contains(withMessage.path.toString))
+    assert(loaded.conversation.messages.map(_.content) == Seq("hello"))
   }
