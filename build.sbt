@@ -13,9 +13,11 @@ val llm4sVersion     = "0.3.4"
 val termflowVersion  = "0.4.0"
 val declineVersion   = "2.4.1"
 val scalatestVersion = "3.2.19"
+val jgitVersion      = "6.10.1.202505221210-r"
 
 lazy val commonSettings = Seq(
   Test / fork := true,
+  Test / javaOptions += s"-Duser.home=${target.value / "test-home"}",
   Compile / doc / sources := Seq.empty,
   Compile / packageDoc / publishArtifact := false
 )
@@ -25,9 +27,10 @@ lazy val `psi-core` = (project in file("modules/core"))
     commonSettings,
     name := "psi-core",
     libraryDependencies ++= Seq(
-      "org.llm4s"     %% "core"      % llm4sVersion,
-      "org.typelevel" %% "cats-core" % "2.13.0",
-      "org.scalatest" %% "scalatest" % scalatestVersion % Test
+      "org.llm4s"        %% "core"             % llm4sVersion,
+      "org.typelevel"    %% "cats-core"        % "2.13.0",
+      "org.eclipse.jgit"  % "org.eclipse.jgit" % jgitVersion,
+      "org.scalatest"    %% "scalatest"        % scalatestVersion % Test
     )
   )
 
@@ -51,8 +54,14 @@ lazy val `psi-cli` = (project in file("modules/cli"))
     Compile / mainClass  := Some("psi.cli.PsiMain"),
     executableScriptName := "psi",
     run / fork           := false,
+    Universal / mappings ~= (_.filterNot(_._2 == "bin/psi.bat")),
+    Universal / mappings ++= {
+      val rootDir = (LocalRootProject / baseDirectory).value
+      Seq((rootDir / "psi.cmd") -> "bin/psi.cmd", (rootDir / "psi.ps1") -> "bin/psi.ps1")
+    },
     libraryDependencies ++= Seq(
-      "com.monovore" %% "decline" % declineVersion
+      "com.monovore"  %% "decline"   % declineVersion,
+      "org.scalatest" %% "scalatest" % scalatestVersion % Test
     )
   )
 

@@ -1,11 +1,11 @@
 package psi.runtime
 
-/** Choose a named Psi provider. Explicit PSI_PROVIDER wins; otherwise first matching API key. */
+/** Choose a named Psi provider: invocation override, environment override, then auto-detection. */
 object ProviderSelect:
   final case class Entry(
-    name: String,
-    keyEnvs: Seq[String] = Seq.empty,
-    extraEnvs: Seq[String] = Seq.empty
+      name: String,
+      keyEnvs: Seq[String] = Seq.empty,
+      extraEnvs: Seq[String] = Seq.empty
   )
 
   val Catalog: Seq[Entry] = Seq(
@@ -23,18 +23,21 @@ object ProviderSelect:
 
   val Names: Seq[String] = Catalog.map(_.name)
 
-  def name(env: Map[String, String]): Either[String, String] =
-    def get(key: String): Option[String] =
-      env.get(key).map(_.trim).filter(_.nonEmpty)
+  def missingInputs(provider: String, env: Map[String, String]): Seq[String] =
+    Catalog.find(_.name == provider).toSeq.flatMap { entry =>
+      val required = if entry.name == "ollama-local" then Seq.empty else Seq(entry.keyEnvs, entry.extraEnvs)
+      required.filter(group => group.nonEmpty && !group.exists(value(env, _).isDefined)).map(_.mkString(" or "))
+    }
 
+  private def value(env: Map[String, String], key: String): Option[String] =
+    env.get(key).map(_.trim).filter(_.nonEmpty)
+
+  def name(env: Map[String, String], overrideName: Option[String] = None): Either[String, String] =
     def present(entry: Entry): Boolean =
-      val hasKey   = entry.keyEnvs.exists(get(_).isDefined)
-      val hasExtra = entry.extraEnvs.exists(get(_).isDefined)
-      if entry.name == "ollama-local" then hasExtra
-      else if entry.name == "azure-main" then hasKey && hasExtra
-      else hasKey
+      if entry.name == "ollama-local" then entry.extraEnvs.exists(value(env, _).isDefined)
+      else missingInputs(entry.name, env).isEmpty
 
-    get("PSI_PROVIDER").orElse(get("LLM4S_PROVIDER")) match
+    overrideName.map(_.trim).orElse(value(env, "PSI_PROVIDER")).orElse(value(env, "LLM4S_PROVIDER")) match
       case Some(requested) if Names.contains(requested) => Right(requested)
       case Some(requested) =>
         Left(s"Unknown provider '$requested'. Known: ${Names.mkString(", ")}")

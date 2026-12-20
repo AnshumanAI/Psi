@@ -3,9 +3,10 @@ package psi.resources
 import org.scalatest.funsuite.AnyFunSuite
 import psi.PsiError
 import psi.runtime.ExpandCatalog
+import psi.tools.ToolMode
 
 import java.nio.charset.StandardCharsets
-import java.nio.file.{ Files, Path }
+import java.nio.file.{Files, Path}
 
 class ExpandSpec extends AnyFunSuite:
 
@@ -21,6 +22,13 @@ class ExpandSpec extends AnyFunSuite:
     )
     assert(doc.get("name").contains("pdf-tools"))
     assert(doc.body.contains("extract.sh"))
+  }
+
+  test("bang commands require explicit shell access") {
+    val cat = ExpandCatalog(Vector.empty, Vector.empty)
+    val cwd = Files.createTempDirectory("psi-bang-")
+    assert(cat.expand("!echo hello", cwd).left.toOption.exists(_.formatted.contains("--tools shell")))
+    assert(cat.expand("!echo hello", cwd, ToolMode.Workspace).isLeft)
   }
 
   test("discovers SKILL.md under a skills root") {
@@ -63,7 +71,7 @@ class ExpandSpec extends AnyFunSuite:
   test("bang expands command output into the prompt") {
     val cat = ExpandCatalog(Vector.empty, Vector.empty)
     val cwd = Files.createTempDirectory("psi-bang-")
-    cat.expand("!echo hello", cwd) match
+    cat.expand("!echo hello", cwd, ToolMode.Shell) match
       case Right(text) =>
         assert(text.contains("I ran:"))
         assert(text.toLowerCase.contains("hello"))

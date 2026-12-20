@@ -1,29 +1,30 @@
 package psi.runtime
 
 import org.llm4s.agent.streaming.AgentEvent
-import org.llm4s.agent.{ Agent, AgentState, AgentStatus }
+import org.llm4s.agent.{Agent, AgentState, AgentStatus}
 import org.llm4s.config.Llm4sConfig
 import org.llm4s.llmconnect.LLMConnect
 import org.llm4s.llmconnect.LLMClient
 import org.llm4s.llmconnect.config.ProviderConfig
-import org.llm4s.llmconnect.model.{ AssistantMessage, Conversation, UserMessage }
+import org.llm4s.llmconnect.model.{AssistantMessage, Conversation, UserMessage}
 import org.llm4s.model.ModelRegistryService
 import org.llm4s.toolapi.ToolRegistry
 import psi.PsiError
-import psi.graph.{ Graph, TurnGraph }
+import psi.graph.{Graph, TurnGraph}
 import psi.resources.ResourceLoader
-import psi.session.{ LoadedSession, ModelChangeEntry, SessionIds, SessionStore, SessionTree }
-import psi.tools.CodingTools
+import psi.search.SearchBackend
+import psi.session.{LoadedSession, ModelChangeEntry, SessionIds, SessionStore, SessionTree}
+import psi.tools.{CodingTools, ToolMode}
 
 import java.nio.file.Path
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 
 final case class SessionSnapshot(
-  session: Option[LoadedSession],
-  state: Option[AgentState],
-  model: String,
-  cwd: Path
+    session: Option[LoadedSession],
+    state: Option[AgentState],
+    model: String,
+    cwd: Path
 ):
   def usageLine: String =
     state
@@ -36,9 +37,9 @@ final case class SessionSnapshot(
 private[psi] trait RpcSession:
   def isRunning: Boolean
   private[psi] def promptWithStarted(
-    text: String,
-    onEvent: AgentEvent => Unit,
-    onStarted: () => Unit
+      text: String,
+      onEvent: AgentEvent => Unit,
+      onStarted: () => Unit
   ): PsiError.Result[AgentState]
   def steer(text: String): PsiError.Result[Unit]
   def followUp(text: String): PsiError.Result[Unit]
@@ -46,6 +47,7 @@ private[psi] trait RpcSession:
   def snapshot: SessionSnapshot
   def modelName: String
   def providerName: String
+  def toolMode: ToolMode = ToolMode.ReadOnly
   def thinking: ThinkingLevel
   def state: Option[AgentState]
   def compact(focus: Option[String] = None): PsiError.Result[AgentState]
@@ -57,21 +59,22 @@ private[psi] trait RpcSession:
   def setModel(providerName: String): PsiError.Result[Unit]
 
 final class AgentSession(
-  private var client: LLMClient,
-  val tools: ToolRegistry,
-  val cwd: Path,
-  private var provider: ProviderConfig,
-  private var namedProvider: String,
-  persist: Boolean,
-  initial: SessionState,
-  private val hooks: TurnGraph.ExtensionHooks = TurnGraph.ExtensionHooks.empty
+    private var client: LLMClient,
+    val tools: ToolRegistry,
+    val cwd: Path,
+    private var provider: ProviderConfig,
+    private var namedProvider: String,
+    persist: Boolean,
+    initial: SessionState,
+    private val hooks: TurnGraph.ExtensionHooks = TurnGraph.ExtensionHooks.empty,
+    override val toolMode: ToolMode = ToolMode.ReadOnly
 ) extends RpcSession:
-  private var agent     = new Agent(client)
-  private val cancelled = new AtomicBoolean(false)
-  private val running   = new AtomicBoolean(false)
+  private var agent         = new Agent(client)
+  private val cancelled     = new AtomicBoolean(false)
+  private val running       = new AtomicBoolean(false)
   private val lifecycleLock = new AnyRef
-  private val stateLock = new AnyRef
-  private var current   = initial
+  private val stateLock     = new AnyRef
+  private var current       = initial
 
   private def readCurrent[A](f: SessionState => A): A = stateLock.synchronized(f(current))
 
@@ -87,7 +90,7 @@ final class AgentSession(
 
   private def updateCurrentResult(f: SessionState => PsiError.Result[SessionState]): PsiError.Result[Unit] =
     stateLock.synchronized {
-      f(current).map { next => current = next }
+      f(current).map(next => current = next)
     }
 
   private def whileIdle[A](operation: String)(action: => PsiError.Result[A]): PsiError.Result[A] =
@@ -145,16 +148,31 @@ final class AgentSession(
   def rename(name: String): PsiError.Result[Unit] =
     val trimmed = name.trim
     if trimmed.isEmpty then Left(PsiError.Session("name must not be empty"))
-    else whileIdle("rename the session") {
-      updateCurrentResult { state =>
-        state.loaded match
-          case None    => Left(PsiError.Session("no session to name"))
-          case Some(l) => Right(state.copy(loaded = Some(l.copy(header = l.header.copy(name = Some(trimmed))))))
+    else
+      whileIdle("rename the session") {
+        updateCurrentResult { state =>
+          state.loaded match
+            case None    => Left(PsiError.Session("no session to name"))
+            case Some(l) => SessionStore.rename(l, trimmed).map(next => state.copy(loaded = Some(next)))
+        }
       }
-    }
 
   def listSessions: PsiError.Result[Vector[LoadedSession]] =
-    SessionStore.list(cwd)
+    if persist then SessionStore.list(cwd)
+    else Left(PsiError.Session("session history is disabled by --no-session"))
+
+  def resume(ref: String): PsiError.Result[Unit] =
+    whileIdle("resume a session") {
+      if !persist then Left(PsiError.Session("session history is disabled by --no-session"))
+      else
+        for
+          saved  <- SessionStore.find(cwd, ref)
+          loaded <- saved.toRight(PsiError.Session(s"session not found: $ref"))
+          agent  <- AgentSession.restoreState(loaded, tools)
+        yield updateCurrent(
+          _.copy(loaded = Some(loaded), agent = agent, steering = Vector.empty, followUp = Vector.empty)
+        )
+    }
 
   def setLeaf(id: String): PsiError.Result[Unit] =
     whileIdle("change the active session branch") {
@@ -173,16 +191,16 @@ final class AgentSession(
 
   private def restoreAgentState(s: SessionState): PsiError.Result[SessionState] =
     s.loaded match
-      case None          => Right(s)
+      case None         => Right(s)
       case Some(loaded) => AgentSession.restoreState(loaded, tools).map(st => s.copy(agent = st))
 
   def prompt(text: String, onEvent: AgentEvent => Unit = _ => ()): PsiError.Result[AgentState] =
     promptWithStarted(text, onEvent, () => ())
 
   override private[psi] def promptWithStarted(
-    text: String,
-    onEvent: AgentEvent => Unit,
-    onStarted: () => Unit
+      text: String,
+      onEvent: AgentEvent => Unit,
+      onStarted: () => Unit
   ): PsiError.Result[AgentState] =
     val started = lifecycleLock.synchronized {
       if running.get() then false
@@ -195,14 +213,14 @@ final class AgentSession(
     else
       try
         onStarted()
-        val initialState = readCurrent(identity)
+        val initialState     = readCurrent(identity)
         var observedSteering = initialState.steering
         var observedFollowUp = initialState.followUp
         val act: Graph.Node[TurnGraph.TurnState] = Graph.node { t =>
           if t.cancelled() then Left(PsiError.Cancelled())
           else
             runTurn(t.session, t.input, onEvent).map { s =>
-              val live = readCurrent(identity)
+              val live        = readCurrent(identity)
               val newSteering = live.steering.drop(observedSteering.size)
               val newFollowUp = live.followUp.drop(observedFollowUp.size)
               observedSteering = live.steering
@@ -217,9 +235,9 @@ final class AgentSession(
                 )
               )
             }
-          }
+        }
         TurnGraph
-          .compile(TurnGraph.noopCompact, act, Expand.node(cwd), hooks)
+          .compile(TurnGraph.noopCompact, act, Expand.node(cwd, toolMode), hooks)
           .run(TurnGraph.TurnState(initialState, text, () => cancelled.get()))
           .flatMap { t =>
             updateCurrent { live =>
@@ -235,7 +253,7 @@ final class AgentSession(
             }
             t.session.agent.toRight(PsiError.Session("turn produced no agent state"))
           }
-      finally lifecycleLock.synchronized { running.set(false) }
+      finally lifecycleLock.synchronized(running.set(false))
 
   def compact(focus: Option[String] = None): PsiError.Result[AgentState] =
     whileIdle("compact the session") {
@@ -288,25 +306,24 @@ final class AgentSession(
     }
 
   private def runTurn(
-    before: SessionState,
-    query: String,
-    onEvent: AgentEvent => Unit
+      before: SessionState,
+      query: String,
+      onEvent: AgentEvent => Unit
   ): PsiError.Result[SessionState] =
-    val addition = ResourceLoader.systemAddition(cwd)
     val prior =
       before.agent.orElse {
-          val msgs = before.conversation.messages
-          if msgs.isEmpty then None
-          else
-            Some(
-              AgentState(
-                conversation = before.conversation,
-                tools = tools,
-                initialQuery = msgs.collectFirst { case UserMessage(c) => c },
-                status = AgentStatus.Complete
-              )
+        val msgs = before.conversation.messages
+        if msgs.isEmpty then None
+        else
+          Some(
+            AgentState(
+              conversation = before.conversation,
+              tools = tools,
+              initialQuery = msgs.collectFirst { case UserMessage(c) => c },
+              status = AgentStatus.Complete
             )
-        }
+          )
+      }
     val result =
       prior match
         case None =>
@@ -315,7 +332,7 @@ final class AgentSession(
               query = query,
               tools = tools,
               onEvent = onEvent,
-              systemPromptAddition = addition
+              systemPromptAddition = ResourceLoader.systemAddition(cwd)
             )
             .left
             .map(PsiError.Llm.apply)
@@ -335,9 +352,9 @@ final class AgentSession(
     }
 
   private def persistTurn(
-    before: SessionState,
-    next: AgentState,
-    firstQuery: String
+      before: SessionState,
+      next: AgentState,
+      firstQuery: String
   ): PsiError.Result[Option[LoadedSession]] =
     if !persist then Right(before.loaded)
     else
@@ -346,15 +363,18 @@ final class AgentSession(
           case Some(s) => Right(s)
           case None    => SessionStore.create(cwd, None)
       base.flatMap { loaded =>
-        val oldMsgs = before.agent.map(_.conversation.messages).filter(_.nonEmpty).getOrElse(before.conversation.messages)
+        val oldMsgs =
+          before.agent.map(_.conversation.messages).filter(_.nonEmpty).getOrElse(before.conversation.messages)
         val newMsgs = next.conversation.messages.drop(oldMsgs.size)
         val toWrite =
           if oldMsgs.isEmpty && newMsgs.headOption.forall(!_.isInstanceOf[UserMessage]) then
             UserMessage(firstQuery) +: newMsgs
           else newMsgs
-        toWrite.foldLeft[PsiError.Result[LoadedSession]](Right(loaded)) { (acc, msg) =>
-          acc.flatMap(SessionStore.appendMessage(_, msg))
-        }.map(Some(_))
+        toWrite
+          .foldLeft[PsiError.Result[LoadedSession]](Right(loaded)) { (acc, msg) =>
+            acc.flatMap(SessionStore.appendMessage(_, msg))
+          }
+          .map(Some(_))
       }
 
   def setModel(providerName: String): PsiError.Result[Unit] =
@@ -367,7 +387,7 @@ final class AgentSession(
         for
           registry <- Llm4sConfig.modelRegistryService().left.map(err => PsiError.Config(err.formatted))
           given ModelRegistryService = registry
-          nextProvider <- Llm4sConfig.provider(requested).left.map(err => PsiError.Config(err.formatted))
+          nextProvider <- ProviderRuntime.load(requested)
           nextClient   <- LLMConnect.getClient(nextProvider).left.map(err => PsiError.Config(err.formatted))
           _            <- persistModelChange(requested, nextProvider.model)
         yield
@@ -396,19 +416,25 @@ final class AgentSession(
 
 object AgentSession:
   def create(
-    cwd: Path,
-    persist: Boolean,
-    existing: Option[LoadedSession],
-    name: Option[String],
-    hooks: TurnGraph.ExtensionHooks = TurnGraph.ExtensionHooks.empty
+      cwd: Path,
+      persist: Boolean,
+      existing: Option[LoadedSession],
+      name: Option[String],
+      hooks: TurnGraph.ExtensionHooks = TurnGraph.ExtensionHooks.empty,
+      toolMode: ToolMode = ToolMode.ReadOnly,
+      requestedProvider: Option[String] = None,
+      searchBackend: SearchBackend = SearchBackend.Keyword
   ): PsiError.Result[AgentSession] =
     for
       registry <- Llm4sConfig.modelRegistryService().left.map(err => PsiError.Config(err.formatted))
       given ModelRegistryService = registry
-      providerName <- ProviderSelect.name(sys.env.toMap).left.map(err => PsiError.Config(missingProvider(err)))
-      provider     <- Llm4sConfig.provider(providerName).left.map(err => PsiError.Config(missingProvider(err.formatted)))
-      client       <- LLMConnect.getClient(provider).left.map(err => PsiError.Config(err.formatted))
-      tools        <- CodingTools.create(cwd)
+      providerName <- ProviderSelect
+        .name(sys.env.toMap, requestedProvider)
+        .left
+        .map(err => PsiError.Config(missingProvider(err)))
+      provider <- ProviderRuntime.load(providerName).left.map(err => PsiError.Config(missingProvider(err.formatted)))
+      client   <- LLMConnect.getClient(provider).left.map(err => PsiError.Config(err.formatted))
+      tools    <- CodingTools.create(cwd, toolMode, searchBackend)
       session <-
         if !persist then Right(None)
         else
@@ -436,7 +462,8 @@ object AgentSession:
           followUpMode = cfg.followUpMode,
           thinking = cfg.thinking
         ),
-        hooks
+        hooks,
+        toolMode
       )
 
   def restoreState(loaded: LoadedSession, tools: ToolRegistry): PsiError.Result[Option[AgentState]] =
@@ -455,11 +482,4 @@ object AgentSession:
       )
 
   private def missingProvider(detail: String): String =
-    s"""No LLM provider configured.
-       |Set PSI_PROVIDER (${ProviderSelect.Names.mkString(", ")})
-       |and the matching API key, or set a key and Psi will pick the provider.
-       |Examples:
-       |  $$env:OPENROUTER_API_KEY='...'
-       |  $$env:PSI_PROVIDER='anthropic-main'; $$env:ANTHROPIC_API_KEY='...'
-       |  $$env:PSI_PROVIDER='openai-main'; $$env:OPENAI_API_KEY='...'
-       |Details: $detail""".stripMargin
+    s"$detail\nRun psi --doctor for an offline setup check. Choose --provider or set PSI_PROVIDER and the matching API key."

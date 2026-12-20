@@ -1,14 +1,18 @@
 package psi.tui
 
 import org.llm4s.agent.streaming.AgentEvent
-import psi.tui.PsiTuiModel.{ Model, Msg }
+import psi.resources.ProjectMemory
+import psi.tui.PsiTuiModel.{Model, Msg}
 import termflow.tui.*
 import termflow.tui.Tui.*
 import termflow.tui.TuiPrelude.*
 
-import scala.concurrent.{ ExecutionContext, Future }
+import scala.concurrent.{ExecutionContext, Future}
 
 object PsiTuiUpdate:
+  private val sessionChanges  = Set("/compact", "/new", "/tree", "/fork", "/clone", "/name", "/resume", "/model")
+  private val builtInCommands = sessionChanges ++ Set("/session", "/thinking", "/memory")
+
   def apply(model: Model, msg: Msg, ctx: RuntimeCtx[Msg])(using ExecutionContext): Tui[Model, Msg] =
     msg match
       case Msg.Resize(w, h) =>
@@ -23,12 +27,12 @@ object PsiTuiUpdate:
         submit(model, text, ctx)
       case Msg.AppendHelp =>
         append(model, Entry(Role.Status, helpText)).tui
-      case Msg.PumpTick =>
-        pump(model).tui
+      case Msg.PumpTick(gen) =>
+        pump(model, gen, ctx).tui
       case Msg.RunComplete(gen) =>
-        finish(model, gen, ok = true, "ready")
+        finish(model, gen, None).tui
       case Msg.RunFailed(gen, message) =>
-        finish(model, gen, ok = false, message)
+        finish(model, gen, Some(message)).tui
       case Msg.ScrollBy(delta) =>
         scroll(model, delta).tui
       case Msg.ScrollToEnd =>
@@ -43,10 +47,12 @@ object PsiTuiUpdate:
       case KeyDecoder.InputKey.PageDown => scroll(model, page).tui
       case KeyDecoder.InputKey.End =>
         model.copy(scrollOffset = PsiTuiView.maxScroll(model), autoTail = true).tui
-      case KeyDecoder.InputKey.Ctrl('C') => Tui(model, Cmd.Exit)
+      case KeyDecoder.InputKey.Ctrl('C') =>
+        model.session.abort()
+        Tui(model, Cmd.Exit)
       case KeyDecoder.InputKey.Escape =>
         model.pending match
-          case Pending.Idle => Tui(model, Cmd.Exit)
+          case Pending.Idle => model.tui
           case Pending.Running(_) =>
             model.session.abort()
             model.copy(status = "aborting…").tui
@@ -62,71 +68,69 @@ object PsiTuiUpdate:
       case ""                => Right(Msg.NoOp)
       case "/quit" | "/exit" => Right(Msg.Quit)
       case "/help"           => Right(Msg.AppendHelp)
-      case "/session" =>
-        val snap = model.session.snapshot
-        Right(
-          Msg.Submit(
-            s"__ui__/session ${snap.session.map(_.path.toString).getOrElse("ephemeral")} ${snap.usageLine}"
-          )
-        )
-      case s if s.startsWith("/compact")  => Right(Msg.Submit(s))
-      case "/new"                          => Right(Msg.Submit("/new"))
-      case s if s.startsWith("/tree")      => Right(Msg.Submit(s))
-      case s if s.startsWith("/fork")      => Right(Msg.Submit(s))
-      case "/clone"                        => Right(Msg.Submit("/clone"))
-      case s if s.startsWith("/name")      => Right(Msg.Submit(s))
-      case s if s.startsWith("/thinking")  => Right(Msg.Submit(s))
-      case s if s.startsWith("/model")     => Right(Msg.Submit(s))
-      case "/resume"                       => Right(Msg.Submit("/resume"))
-      case s if s.startsWith("/skill:")    => Right(Msg.Submit(s))
-      case s if s.startsWith("/") =>
-        val name = s.drop(1).takeWhile(!_.isWhitespace)
+      case s if builtInCommands.contains(commandName(s)) || s.startsWith("/skill:") =>
+        Right(Msg.Submit(s))
+      case s if s.startsWith("/") && !s.startsWith("//") =>
+        val name = commandName(s).drop(1)
         if psi.runtime.Expand.load(model.session.cwd).template(name).isDefined then Right(Msg.Submit(s))
-        else Left(TermFlowError.CommandError(s"unknown command: $s"))
+        else Left(TermFlowError.CommandError(s"unknown command: /$name"))
       case other => Right(Msg.Submit(other))
 
+  private def commandName(text: String): String = text.takeWhile(!_.isWhitespace)
+
   private def submit(model: Model, text: String, ctx: RuntimeCtx[Msg])(using ExecutionContext): Tui[Model, Msg] =
-    text match
-      case s if s.startsWith("__ui__/session") =>
-        append(model, Entry(Role.Status, s.stripPrefix("__ui__/session ").trim)).tui
-      case s if s.startsWith("/compact") =>
-        val focus = s.stripPrefix("/compact").trim
-        model.session.compact(Option(focus).filter(_.nonEmpty)) match
+    val command     = commandName(text)
+    val arg         = text.drop(command.length).trim
+    val optionalArg = Option.when(arg.nonEmpty)(arg)
+    command match
+      case cmd if sessionChanges.contains(cmd) && model.pending != Pending.Idle =>
+        model.copy(status = s"Wait for the turn to finish before using $cmd").tui
+      case "/session" =>
+        val snap  = model.session.snapshot
+        val label = snap.session.flatMap(_.header.name).getOrElse("Unnamed session")
+        val file  = snap.session.map(_.path.toString).getOrElse("Not saved (--no-session)")
+        append(
+          model,
+          Entry(Role.Status, s"$label\n$file\n${snap.usageLine} · tools: ${model.session.toolMode.label}")
+        ).tui
+      case "/memory" =>
+        val heading = s"${ProjectMemory.RelativePath} (loaded into new conversations)"
+        val body = ProjectMemory.read(model.session.cwd) match
+          case Right(Some(notes)) => s"$heading\n\n$notes"
+          case Right(None)        => s"No project notes. Create $heading."
+          case Left(err)          => err.formatted
+        append(model, Entry(Role.Status, body)).tui
+      case "/compact" =>
+        model.session.compact(optionalArg) match
           case Left(err) => model.copy(status = err.formatted).tui
           case Right(_)  => append(model.copy(status = "compacted"), Entry(Role.Status, "conversation compacted")).tui
-      case s if s == "/tree" || s.startsWith("/tree ") =>
-        val id = s.stripPrefix("/tree").trim
-        if id.isEmpty then append(model, Entry(Role.Status, model.session.treeText)).tui
+      case "/tree" =>
+        if arg.isEmpty then append(model, Entry(Role.Status, model.session.treeText)).tui
         else
-          model.session.setLeaf(id) match
+          model.session.setLeaf(arg) match
             case Left(err) => model.copy(status = err.formatted).tui
-            case Right(_)  => append(model.copy(status = s"leaf $id"), Entry(Role.Status, model.session.treeText)).tui
-      case s if s == "/fork" || s.startsWith("/fork ") =>
-        val id = Option(s.stripPrefix("/fork").trim).filter(_.nonEmpty)
-        model.session.fork(id, None) match
+            case Right(_)  => showSession(model, s"Switched to branch $arg").tui
+      case "/fork" =>
+        model.session.fork(optionalArg, None) match
           case Left(err) => model.copy(status = err.formatted).tui
-          case Right(_)  => append(model.copy(status = "forked"), Entry(Role.Status, "forked into a new session file")).tui
+          case Right(_)  => showSession(model, "Forked into a new session").tui
       case "/clone" =>
         model.session.cloneBranch(None) match
           case Left(err) => model.copy(status = err.formatted).tui
-          case Right(_)  => append(model.copy(status = "cloned"), Entry(Role.Status, "cloned active branch")).tui
-      case s if s.startsWith("/name") =>
-        model.session.rename(s.stripPrefix("/name").trim) match
+          case Right(_)  => showSession(model, "Cloned active branch").tui
+      case "/name" =>
+        model.session.rename(arg) match
           case Left(err) => model.copy(status = err.formatted).tui
-          case Right(_)  => append(model, Entry(Role.Status, s"session named ${s.stripPrefix("/name").trim}")).tui
-      case s if s == "/thinking" || s.startsWith("/thinking ") =>
-        val arg = s.stripPrefix("/thinking").trim
-        val level =
-          if arg.isEmpty then model.session.cycleThinking
-          else
-            psi.runtime.ThinkingLevel.fromString(arg) match
-              case Some(l) =>
-                model.session.setThinking(l)
-                l
-              case None => model.session.thinking
-        append(model.copy(status = s"thinking ${level.label}"), Entry(Role.Status, s"thinking ${level.label}")).tui
-      case s if s == "/model" || s.startsWith("/model ") =>
-        val arg = s.stripPrefix("/model").trim
+          case Right(_)  => append(model, Entry(Role.Status, s"Session named $arg")).tui
+      case "/thinking" =>
+        if arg.isEmpty then model.copy(status = s"Thinking ${model.session.cycleThinking.label}").tui
+        else
+          psi.runtime.ThinkingLevel.fromString(arg) match
+            case Some(level) =>
+              model.session.setThinking(level)
+              model.copy(status = s"Thinking ${level.label}").tui
+            case None => model.copy(status = s"Unknown thinking level: $arg").tui
+      case "/model" =>
         if arg.isEmpty then
           val names = psi.runtime.ProviderSelect.Names.mkString(", ")
           append(
@@ -142,88 +146,96 @@ object PsiTuiUpdate:
                 Entry(Role.Status, s"provider ${model.session.providerName} model ${model.session.modelName}")
               ).tui
       case "/resume" =>
-        model.session.listSessions match
-          case Left(err) => model.copy(status = err.formatted).tui
-          case Right(xs) =>
-            val body =
-              if xs.isEmpty then "(no sessions)"
-              else
-                xs.map { s =>
-                  val nm = s.header.name.getOrElse("(unnamed)")
-                  s"${s.header.id.take(8)} $nm ${s.path.getFileName}"
-                }.mkString("\n")
-            append(model, Entry(Role.Status, body)).tui
+        if arg.isEmpty then browseSessions(model).tui
+        else
+          model.session.resume(arg) match
+            case Left(err) => model.copy(status = err.formatted).tui
+            case Right(_)  => showSession(model, "Resumed session").tui
       case "/new" =>
-        model.session.newSession(None) match
+        model.session.newSession(optionalArg) match
           case Left(err) => model.copy(status = err.formatted).tui
-          case Right(_) =>
-            model
-              .copy(
-                entries = Vector(Entry(Role.Status, "new session")),
-                status = "new session",
-                pending = Pending.Idle
-              )
-              .tui
-      case prompt =>
+          case Right(_)  => showSession(model, "New session").tui
+      case _ =>
         model.pending match
           case Pending.Running(_) =>
-            model.session.steer(prompt) match
+            model.session.steer(text) match
               case Left(err) => model.copy(status = err.formatted).tui
               case Right(_) =>
-                append(model, Entry(Role.Status, s"queued steer: $prompt")).copy(status = "steer queued").tui
+                append(model, Entry(Role.Status, s"queued steer: $text")).copy(status = "steer queued").tui
           case Pending.Idle =>
-            startTurn(model, prompt, ctx)
+            startTurn(model, text, ctx)
+
+  private def browseSessions(model: Model): Model =
+    model.session.listSessions match
+      case Left(err) => model.copy(status = err.formatted)
+      case Right(sessions) =>
+        val current = model.session.session.map(_.header.id)
+        val saved = sessions.filter(s => s.header.name.nonEmpty || s.entries.nonEmpty || current.contains(s.header.id))
+        val body =
+          if saved.isEmpty then "No saved sessions in this workspace."
+          else
+            saved
+              .map { s =>
+                val mark = if current.contains(s.header.id) then "  (active)" else ""
+                s"${s.header.id}  ${s.header.name.getOrElse("Unnamed session")}$mark"
+              }
+              .mkString("To open a saved session, use /resume <id>.\n", "\n", "")
+        append(model, Entry(Role.Status, body))
+
+  private def showSession(model: Model, status: String): Model =
+    val history = model.session.session.toVector.flatMap(Entry.saved)
+    retail(model.copy(entries = history :+ Entry(Role.Status, status), status = status, autoTail = true))
 
   private def startTurn(model: Model, prompt: String, ctx: RuntimeCtx[Msg])(using ExecutionContext): Tui[Model, Msg] =
-        val gen  = model.generation + 1
-        val pump = new EventPump
-        Sub.Every(40L, () => Msg.PumpTick, ctx)
-        val next = append(model, Entry(Role.User, prompt)).copy(
-          pending = Pending.Running(gen),
-          generation = gen,
-          pump = pump,
-          status = "running…",
-          autoTail = true
-        )
-        val task: AsyncResult[Unit] = Future {
-          next.session.prompt(prompt, ev => pump.offer(ev)) match
-            case Right(_)  => Right(())
-            case Left(err) => Left(TermFlowError.Unexpected(err.formatted, None))
-        }
-        val cmd = Cmd.asyncResult[Unit, Msg](
-          task = task,
-          onSuccess = (_: Unit) => Msg.RunComplete(gen),
-          onError = err => Msg.RunFailed(gen, err.toString)
-        )
-        Tui(next, cmd)
+    val gen  = model.generation + 1
+    val pump = new EventPump
+    val next = append(model.copy(autoTail = true), Entry(Role.User, prompt)).copy(
+      pending = Pending.Running(gen),
+      generation = gen,
+      pump = pump,
+      status = "running…"
+    )
+    val task: AsyncResult[Option[String]] = Future {
+      val outcome = next.session.prompt(prompt, ev => if pump.offer(ev) then ctx.publish(Cmd.GCmd(Msg.PumpTick(gen))))
+      Right(outcome.left.toOption.map(_.formatted))
+    }
+    val cmd = Cmd.asyncResult[Option[String], Msg](
+      task = task,
+      onSuccess = {
+        case None        => Msg.RunComplete(gen)
+        case Some(error) => Msg.RunFailed(gen, error)
+      },
+      onError = err => Msg.RunFailed(gen, err.toString)
+    )
+    Tui(next, cmd)
 
-  private def pump(model: Model): Model =
+  private def pump(model: Model, gen: Long, ctx: RuntimeCtx[Msg]): Model =
     model.pending match
-      case Pending.Running(_) =>
-        val events = model.pump.drain()
-        if events.isEmpty then model
-        else retail(events.foldLeft(model)(applyEvent))
-      case Pending.Idle => model
+      case Pending.Running(active) if active == gen =>
+        val (events, more) = model.pump.drain()
+        if more then ctx.publish(Cmd.GCmd(Msg.PumpTick(gen)))
+        retail(events.foldLeft(model)(applyEvent))
+      case _ => model
 
   private def applyEvent(model: Model, ev: AgentEvent): Model =
     ev match
       case AgentEvent.TextDelta(delta, _) =>
         appendToAssistant(model, delta)
       case AgentEvent.ToolCallStarted(_, name, args, _) =>
-        append(model, Entry(Role.Tool, s"$name $args"))
+        model.copy(entries = model.entries :+ Entry(Role.Tool, s"$name ${args.toString.take(180)}"))
       case AgentEvent.ToolCallCompleted(_, name, result, success, _, _) =>
         val flag = if success then "ok" else "err"
-        append(model, Entry(Role.Tool, s"$name $flag ${result.take(240)}"))
-      case AgentEvent.AgentFailed(error, _, _) =>
-        append(model, Entry(Role.Status, error.formatted))
+        model.copy(entries = model.entries :+ Entry(Role.Tool, s"$name $flag ${result.take(240)}"))
       case _ => model
 
-  private def finish(model: Model, gen: Long, ok: Boolean, status: String): Tui[Model, Msg] =
+  private[tui] def finish(model: Model, gen: Long, error: Option[String]): Model =
     model.pending match
       case Pending.Running(g) if g == gen =>
-        model.pump.stop()
-        retail(model.copy(pending = Pending.Idle, status = if ok then "ready" else status)).tui
-      case _ => model.tui
+        val drained = model.pump.closeAndDrain().foldLeft(model)(applyEvent)
+        val status  = error.fold("ready")(_ => "Turn failed")
+        val entries = drained.entries ++ error.map(msg => Entry(Role.Status, msg))
+        retail(drained.copy(entries = entries, pending = Pending.Idle, status = status))
+      case _ => model
 
   private def append(model: Model, entry: Entry): Model =
     retail(model.copy(entries = model.entries :+ entry))
@@ -231,12 +243,12 @@ object PsiTuiUpdate:
   private def appendToAssistant(model: Model, delta: String): Model =
     model.entries.lastOption match
       case Some(Entry(Role.Assistant, content)) =>
-        retail(model.copy(entries = model.entries.dropRight(1) :+ Entry(Role.Assistant, content + delta)))
+        model.copy(entries = model.entries.updated(model.entries.size - 1, Entry(Role.Assistant, content + delta)))
       case _ =>
-        append(model, Entry(Role.Assistant, delta))
+        model.copy(entries = model.entries :+ Entry(Role.Assistant, delta))
 
   private def scroll(model: Model, delta: Int): Model =
-    val max = PsiTuiView.maxScroll(model)
+    val max  = PsiTuiView.maxScroll(model)
     val next = math.max(0, math.min(max, model.scrollOffset + delta))
     model.copy(scrollOffset = next, autoTail = next >= max)
 
@@ -246,7 +258,8 @@ object PsiTuiUpdate:
   private def helpText: String =
     """/help     this list
       |/session  show session path and usage
-      |/resume   list sessions for this directory
+      |/memory   view project notes for new conversations
+      |/resume [id]  list or open sessions for this directory
       |/tree [id]  show tree or jump to an entry
       |/fork [id]  fork into a new session file
       |/clone    duplicate the active branch
@@ -254,9 +267,8 @@ object PsiTuiUpdate:
       |/thinking [level]  show/cycle/set thinking
       |/model [name]  list or switch provider
       |/compact [focus]  compress conversation context
-      |/new      start a new session
+      |/new [name]  start a new session
       |/skill:name [args]  load a skill
-      |!cmd      run a command and send output to the model
-      |!!cmd     run a command without sending to the model
+      |!cmd      run a command and send output to the model (requires --tools shell)
       |/quit     exit
       |Enter while running queues a steer; Escape aborts""".stripMargin

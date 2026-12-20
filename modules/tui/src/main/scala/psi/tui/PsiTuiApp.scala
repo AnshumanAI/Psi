@@ -1,7 +1,7 @@
 package psi.tui
 
 import psi.runtime.AgentSession
-import psi.tui.PsiTuiModel.{ Model, Msg }
+import psi.tui.PsiTuiModel.{Model, Msg}
 import termflow.tui.*
 import termflow.tui.Tui.*
 import termflow.tui.TuiPrelude.*
@@ -12,11 +12,12 @@ final class PsiTuiApp(session: AgentSession)(using ExecutionContext) extends Tui
   override def init(ctx: RuntimeCtx[Msg]): Tui[Model, Msg] =
     Sub.InputKey(Msg.ConsoleInputKey.apply, Msg.ConsoleInputError.apply, ctx)
     Sub.TerminalResize(250L, Msg.Resize.apply, ctx)
-    Model(
+    val entries = session.session.toVector.flatMap(Entry.saved)
+    val initial = Model(
       width = ctx.terminal.width,
       height = ctx.terminal.height,
       session = session,
-      entries = Vector(Entry(Role.Status, "psi ready. type a request or /help.")),
+      entries = entries,
       scrollOffset = 0,
       autoTail = true,
       prompt = PromptHistory.initial(InMemoryHistoryStore(maxEntries = 200)),
@@ -24,7 +25,8 @@ final class PsiTuiApp(session: AgentSession)(using ExecutionContext) extends Tui
       status = "ready",
       generation = 0L,
       pump = new EventPump
-    ).tui
+    )
+    initial.copy(scrollOffset = PsiTuiView.maxScroll(initial)).tui
 
   override def update(model: Model, msg: Msg, ctx: RuntimeCtx[Msg]): Tui[Model, Msg] =
     PsiTuiUpdate(model, msg, ctx)

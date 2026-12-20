@@ -1,22 +1,22 @@
 package psi.session
 
-import org.llm4s.llmconnect.model.{ Conversation, Message, SystemMessage }
+import org.llm4s.llmconnect.model.{Conversation, Message, SystemMessage}
 import psi.PsiError
 
 import java.nio.charset.StandardCharsets
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
-import java.nio.file.{ Files, Path, StandardCopyOption, StandardOpenOption }
-import java.time.{ Instant, LocalDateTime, ZoneOffset }
+import java.nio.file.{Files, Path, StandardCopyOption, StandardOpenOption}
+import java.time.{Instant, LocalDateTime, ZoneOffset}
 import java.time.format.DateTimeFormatter
 import scala.jdk.CollectionConverters.*
-import scala.util.Try
+import scala.util.{Try, Using}
 
 final case class LoadedSession(
-  path: Path,
-  header: SessionHeader,
-  entries: Vector[SessionEntry],
-  leafId: Option[String]
+    path: Path,
+    header: SessionHeader,
+    entries: Vector[SessionEntry],
+    leafId: Option[String]
 ):
   def conversation: Conversation =
     SessionTree.conversation(entries, leafId)
@@ -62,67 +62,101 @@ object SessionStore:
     )
     append(session, entry)
 
+  def rename(session: LoadedSession, name: String): PsiError.Result[LoadedSession] =
+    val label = name.trim
+    if label.isEmpty then Left(PsiError.Session("name must not be empty"))
+    else
+      val entry = SessionNameEntry(
+        SessionIds.next(),
+        session.lastParentId,
+        Instant.now().toString,
+        session.header.id,
+        label
+      )
+      append(session, entry).map(s => s.copy(header = s.header.copy(name = Some(label))))
+
   def load(path: Path): PsiError.Result[LoadedSession] =
     Try(Files.readAllLines(path, StandardCharsets.UTF_8).asScala.toVector).toEither.left
       .map(ex => PsiError.fromThrowable(s"failed to read $path", ex))
       .flatMap { lines =>
-        val nonEmpty = lines.map(_.trim).filter(_.nonEmpty)
+        val nonEmpty = lines.zipWithIndex.filterNot(_._1.isBlank)
         if nonEmpty.isEmpty then Left(PsiError.Session(s"empty session file: $path"))
         else
+          def parseError(index: Int)(detail: String): PsiError =
+            PsiError.Session(s"$path:${index + 1}: $detail")
+
+          val (first, firstIndex) = nonEmpty.head
           for
-            header <- SessionCodec.readHeader(nonEmpty.head).left.map(PsiError.Session.apply)
+            header <- SessionCodec.readHeader(first).left.map(parseError(firstIndex))
             entries <- nonEmpty.tail.foldLeft[PsiError.Result[Vector[SessionEntry]]](Right(Vector.empty)) {
-              case (acc, line) =>
+              case (acc, (line, index)) =>
                 acc.flatMap { xs =>
-                  SessionCodec.readEntry(line, header.version).left.map(PsiError.Session.apply).map(xs :+ _)
+                  SessionCodec.readEntry(line, header.version).left.map(parseError(index)).map(xs :+ _)
                 }
             }
-          yield LoadedSession(path, header, entries, entries.lastOption.map(_.id))
+          yield
+            // A fork can carry source name events, but only its own name updates apply.
+            val name = entries.reverseIterator
+              .collectFirst {
+                case e: SessionNameEntry if e.sessionId == header.id => e.name
+              }
+              .orElse(header.name)
+            LoadedSession(path, header.copy(name = name), entries, entries.lastOption.map(_.id))
       }
 
   def list(cwd: Path): PsiError.Result[Vector[LoadedSession]] =
     val dir = dirFor(cwd)
     if !Files.isDirectory(dir) then Right(Vector.empty)
     else
-      Try {
-        Files
-          .list(dir)
+      Using(Files.list(dir)) { paths =>
+        paths
           .iterator()
           .asScala
-          .filter(_.getFileName.toString.endsWith(".jsonl"))
+          .filter(p => p.getFileName.toString.endsWith(".jsonl") && Files.isRegularFile(p))
+          .flatMap(p => Try(Files.getLastModifiedTime(p).toMillis).toOption.map(_ -> p))
           .toVector
-          .sortBy(p => Files.getLastModifiedTime(p).toMillis)(using Ordering.Long.reverse)
+          .sortBy(_._1)(using Ordering.Long.reverse)
       }.toEither.left
         .map(ex => PsiError.fromThrowable("failed to list sessions", ex))
-        .flatMap { paths =>
-          paths.foldLeft[PsiError.Result[Vector[LoadedSession]]](Right(Vector.empty)) { (acc, path) =>
-            acc.flatMap(xs => load(path).map(xs :+ _))
+        .map { paths =>
+          val current = cwd.toAbsolutePath.normalize()
+          paths.flatMap { case (_, path) => load(path).toOption }.filter { session =>
+            // Two different directory names can produce the same legacy slug.
+            Try(Path.of(session.header.cwd).toAbsolutePath.normalize() == current).getOrElse(false)
           }
         }
 
   def mostRecent(cwd: Path): PsiError.Result[Option[LoadedSession]] =
-    list(cwd).map(_.headOption)
+    list(cwd).map(_.find(s => s.header.name.nonEmpty || s.entries.exists(_.isInstanceOf[MessageEntry])))
 
   def find(cwd: Path, pathOrId: String): PsiError.Result[Option[LoadedSession]] =
-    val asPath = Path.of(pathOrId)
-    if Files.isRegularFile(asPath) then load(asPath).map(Some(_))
+    val ref = pathOrId.trim
+    if ref.isEmpty then Left(PsiError.Session("session reference must not be empty"))
     else
-      list(cwd).map { sessions =>
-        sessions.find { s =>
-          s.header.id == pathOrId || s.header.id.startsWith(pathOrId) ||
-          s.path.getFileName.toString.contains(pathOrId)
+      Try(cwd.resolve(Path.of(ref)).normalize()).toEither.left
+        .map(ex => PsiError.fromThrowable("invalid session reference", ex))
+        .flatMap { asPath =>
+          if Files.isRegularFile(asPath) then load(asPath).map(Some(_))
+          else
+            list(cwd).flatMap { sessions =>
+              val exact = sessions.find(s => s.header.id == ref || s.path.getFileName.toString == ref)
+              val matches = exact.toVector match
+                case Vector() => sessions.filter(_.header.id.startsWith(ref))
+                case found    => found
+              if matches.size > 1 then Left(PsiError.Session(s"ambiguous session id: $ref; use the full id"))
+              else Right(matches.headOption)
+            }
         }
-      }
 
   def setLeaf(session: LoadedSession, id: String): PsiError.Result[LoadedSession] =
     if SessionTree.exists(session.entries, id) then Right(session.copy(leafId = Some(id)))
     else Left(PsiError.Session(s"unknown entry id $id"))
 
   def fork(
-    from: LoadedSession,
-    cwd: Path,
-    atLeaf: Option[String],
-    name: Option[String]
+      from: LoadedSession,
+      cwd: Path,
+      atLeaf: Option[String],
+      name: Option[String]
   ): PsiError.Result[LoadedSession] =
     Try {
       val copied = SessionTree.pathTo(from.entries, atLeaf.orElse(from.leafId))

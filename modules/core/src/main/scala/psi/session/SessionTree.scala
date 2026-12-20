@@ -1,6 +1,6 @@
 package psi.session
 
-import org.llm4s.llmconnect.model.{ Conversation, Message, UserMessage }
+import org.llm4s.llmconnect.model.{Conversation, Message, UserMessage}
 
 object SessionTree:
   def index(entries: Vector[SessionEntry]): Map[String, SessionEntry] =
@@ -39,9 +39,9 @@ object SessionTree:
             .flatMap(id => Some(path.indexWhere(_.id == id)).filter(_ >= 0))
             .getOrElse(idx)
           val summary = UserMessage(s"<session-summary>\n${c.summary}\n</session-summary>")
-          (Vector(summary), path.slice(keptIdx, idx))
-    val extras = slice.collect {
-      case b: BranchSummaryEntry => UserMessage(s"<branch-summary>\n${b.summary}\n</branch-summary>")
+          (Vector(summary), path.slice(keptIdx, idx) ++ path.drop(idx + 1))
+    val extras = slice.collect { case b: BranchSummaryEntry =>
+      UserMessage(s"<branch-summary>\n${b.summary}\n</branch-summary>")
     }
     val msgs = slice.collect { case MessageEntry(_, _, _, message) => message }
     summaryMsgs ++ extras ++ msgs
@@ -66,6 +66,6 @@ object SessionTree:
       def lines(parent: Option[String], indent: String): Vector[String] =
         byParent.getOrElse(parent, Vector.empty).flatMap { e =>
           val mark = if leafId.contains(e.id) then "  ←" else ""
-          (s"$indent${e.id} ${preview(e)}$mark") +: lines(Some(e.id), indent + "  ")
+          s"$indent${e.id} ${preview(e)}$mark" +: lines(Some(e.id), indent + "  ")
         }
       lines(None, "").mkString("\n")

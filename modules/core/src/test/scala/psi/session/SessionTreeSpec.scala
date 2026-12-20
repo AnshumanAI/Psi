@@ -50,4 +50,7 @@ class SessionTreeSpec extends AnyFunSuite:
     val msgs = SessionTree.conversation(entries, Some("cmp1")).messages.map(_.content)
     assert(msgs.head.contains("did A"))
     assert(msgs.tail == Seq("approach A", "doing A"))
+    val later     = entries :+ msg("after", Some("cmp1"), "later turn")
+    val recovered = SessionTree.conversation(later, Some("after")).messages.map(_.content)
+    assert(recovered == msgs :+ "later turn")
   }

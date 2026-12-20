@@ -1,0 +1,91 @@
+name: Verify Psi
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - name: Test and package
+        run: sbt -batch test psi-cli/stage psi-cli/Universal/packageBin
+      - name: Smoke-test the checkout launcher in Git Bash
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash ./psi --version
+      - name: Smoke-test the Unix package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          dest="$(mktemp -d)"
+          unzip -q modules/cli/target/universal/psi-cli-*.zip -d "$dest"
+          launchers=("$dest"/psi-cli-*/bin/psi)
+          "${launchers[0]}" --help
+          status=0
+          "${launchers[0]}" --json || status=$?
+          [[ "$status" -eq 2 ]]
+          "${launchers[0]}" --version
+          "${launchers[0]}" --doctor --provider ollama-local
+          search="$(PSI_PROVIDER=invalid-for-smoke "${launchers[0]}" --search SessionStore --search-path modules/core)"
+          [[ "$search" == *'Search: keyword'* && "$search" == *'psi/session/SessionStore.scala:'* ]]
+          replies="$(printf '%s\n' '[]' '{"type":"get_state","id":"smoke"}' |
+            "${launchers[0]}" --rpc --provider ollama-local --no-session)"
+          [[ "$replies" == *'"success":false'* && "$replies" == *'"id":"smoke"'* && "$replies" == *'"toolMode":"read-only"'* ]]
+      - name: Smoke-test the Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem 'modules/cli/target/universal/psi-cli-*.zip' -File | Select-Object -First 1
+          $dest = Join-Path $env:RUNNER_TEMP 'Psi package (smoke)'
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $dest
+          $app = Get-ChildItem -LiteralPath $dest -Directory | Select-Object -First 1
+          $psi = Join-Path $app.FullName 'bin/psi.cmd'
+          & $psi --help
+          if ($LASTEXITCODE -ne 0) { throw 'Help check failed' }
+          & $psi --json
+          if ($LASTEXITCODE -ne 2) { throw 'Invalid flag check failed' }
+          & $psi --version
+          if ($LASTEXITCODE -ne 0) { throw 'Version check failed' }
+          & $psi --doctor --provider ollama-local
+          if ($LASTEXITCODE -ne 0) { throw 'Doctor check failed' }
+          $previous = $env:PSI_PROVIDER
+          try {
+            $env:PSI_PROVIDER = 'invalid-for-smoke'
+            $search = (& $psi --search SessionStore --search-path modules/core) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $search -notmatch 'Search: keyword' -or $search -notmatch 'psi/session/SessionStore\.scala:') {
+              throw 'Offline code search check failed'
+            }
+          } finally {
+            $env:PSI_PROVIDER = $previous
+          }
+          $lines = @('[]', '{"type":"get_state","id":"smoke"}') | & $psi --rpc --provider ollama-local --no-session
+          if ($LASTEXITCODE -ne 0) { throw 'RPC startup failed' }
+          $replies = @($lines | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+          if ($replies.Count -ne 2 -or $replies[0].success -or !$replies[1].success -or
+              $replies[1].id -ne 'smoke' -or $replies[1].data.toolMode -ne 'read-only') {
+            throw 'Unexpected RPC responses'
+          }
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: psi-universal
+          path: modules/cli/target/universal/psi-cli-*.zip
+          if-no-files-found: error

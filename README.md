@@ -4,71 +4,33 @@
   <img src="psi-logo.jpg" alt="Psi logo" width="180">
 </p>
 
-A Pi-style coding-agent harness in Scala 3, built on published [llm4s](https://github.com/llm4s/llm4s) and [termflow](https://github.com/llm4s/termflow).
+A local coding-agent harness in Scala 3, built on [llm4s](https://github.com/llm4s/llm4s) and [TermFlow](https://github.com/llm4s/termflow). Use it as an interactive terminal app, a one-shot CLI, or a JSONL subprocess.
 
-Psi is a product on top of llm4s, not a second LLM SDK. Default tools are `read`, `write`, `edit`, and `bash`.
+## Quickstart
 
-## Run the harness (step by step)
+Use **JDK 21+** on `PATH` or set `JAVA_HOME`. From source, also install **sbt 1.11+**; the launcher stages the app on first use. A packaged ZIP only needs Java.
 
-### 1. Install prerequisites
-
-- **JDK 21+** on `PATH` (or set `JAVA_HOME`)
-- **sbt 1.11+** on `PATH` (only needed the first time, to stage the app)
-- An API key for at least one provider
-
-Check:
-
-```bash
-java -version
-sbt --version
-```
+Run Psi from the directory you want the agent to work in. From this checkout:
 
 ```powershell
-java -version
-sbt --version
+.\psi.cmd --doctor --provider ollama-local
+.\psi.cmd --provider ollama-local -p "Explain the structure of this repository"
+.\psi.cmd --provider ollama-local --tools workspace
 ```
-
-### 2. Open the repo root
-
-All commands below assume you are in the Psi checkout (the directory that contains `psi`, `psi.cmd`, and `build.sbt`).
 
 ```bash
-cd /path/to/Psi
-chmod +x psi
+bash ./psi --doctor --provider ollama-local
+bash ./psi --provider ollama-local -p "Explain the structure of this repository"
+bash ./psi --provider ollama-local --tools workspace
 ```
 
-```powershell
-cd C:\path\to\Psi
-```
+The first command is an offline setup check. It does not try to connect to Ollama or require any API keys. For a prompt you need a running local Ollama model (`--provider ollama-local`) or a configured hosted provider. Replace `ollama-local` with your provider name to check its environment settings.
 
-### 3. Set a provider
+### Providers
 
-Psi picks the first matching API key unless you set `PSI_PROVIDER`. OpenRouter is the usual default.
+Choose a provider for one invocation with `--provider NAME`, or set `PSI_PROVIDER` (`LLM4S_PROVIDER` is an alias). Otherwise Psi picks the first configured provider in the order shown below. Set the provider's model override, such as `OPENROUTER_MODEL` or `OLLAMA_MODEL`, before launching.
 
-**Bash / Linux / macOS / Git Bash**
-
-```bash
-export OPENROUTER_API_KEY="sk-or-..."
-export OPENROUTER_MODEL="anthropic/claude-sonnet-4.5"
-```
-
-**PowerShell**
-
-```powershell
-$env:OPENROUTER_API_KEY = "sk-or-..."
-$env:OPENROUTER_MODEL = "anthropic/claude-sonnet-4.5"
-```
-
-**cmd.exe**
-
-```bat
-set OPENROUTER_API_KEY=sk-or-...
-set OPENROUTER_MODEL=anthropic/claude-sonnet-4.5
-```
-
-To pin a named provider instead:
-
-| `PSI_PROVIDER` | Required env |
+| Provider | Environment |
 | --- | --- |
 | `openrouter-main` | `OPENROUTER_API_KEY` |
 | `anthropic-main` | `ANTHROPIC_API_KEY` |
@@ -79,128 +41,80 @@ To pin a named provider instead:
 | `mistral-main` | `MISTRAL_API_KEY` |
 | `cohere-main` | `COHERE_API_KEY` |
 | `zai-main` | `ZAI_API_KEY` |
-| `ollama-local` | `OLLAMA_BASE_URL` or `OLLAMA_MODEL` |
+| `ollama-local` | No key; `OLLAMA_BASE_URL` or `OLLAMA_MODEL` also enables autodetection. Defaults: `http://localhost:11434`, `llama3.2`. |
 
-`LLM4S_PROVIDER` is accepted as an alias for `PSI_PROVIDER`.
+### Tool access
 
-### 4. Confirm the launcher
+| Flag | Agent tools |
+| --- | --- |
+| `--tools read-only` (default) | List directories (`ls`), read files (`read`), and search code (`search_code`) in the workspace |
+| `--tools workspace` | Also create, overwrite, and edit workspace files (`write`, `edit`) |
+| `--tools shell` | Also run non-interactive shell commands (`bash` on Unix, `cmd.exe` on Windows) |
 
-First launch may take a few minutes: `sbt` stages jars under `modules/cli/target/universal/stage`. Later launches skip sbt.
+Choose the least access the task needs. **Shell access is not sandboxed**: commands run as your user with the inherited environment and can act outside the workspace. Psi does not ask for per-command approval in this mode. It is opt-in per invocation, including in RPC and print modes. Run Psi from a trusted workspace; project rules, selected skills, memory, and tool results can be sent to the selected model. `--no-session` disables on-disk transcripts, not provider requests.
 
-**Bash / Linux / macOS / Git Bash**
+### Code search
 
-```bash
-./psi --help
-./psi --version
+Use `--search` directly with no chat API key or session, or let the agent call `search_code` in any tool mode:
+
+```powershell
+.\psi.cmd --search 'SessionStore'
+.\psi.cmd --search 'restore a saved conversation' --search-path modules/core
 ```
 
-**PowerShell or cmd.exe**
+On Unix, use `bash ./psi` in place of `.\psi.cmd`. Keyword search ranks filenames, identifiers, and text, and returns workspace-relative file and line ranges with short previews. Use exact text search when you need every occurrence rather than a ranked shortlist. Git worktrees use `git` on `PATH` to find tracked and nonignored untracked files; plain folders use local `.gitignore` rules. Both skip links, common generated folders and secret filenames, and non-source/binary files. Results are capped and marked partial if a work limit is reached.
 
-```bat
-psi.cmd --help
-psi.cmd --version
+For semantic matches without a remote embedding API, start a local Ollama server, install the embedding model once, then opt in:
+
+```powershell
+ollama pull qwen3-embedding:0.6b
+.\psi.cmd --search 'where are old chats reopened' --search-backend ollama
+.\psi.cmd --provider openrouter-main --search-backend ollama
 ```
 
-You should see `psi 0.1.0-SNAPSHOT` and the flag list. These two commands do not call the model.
+The last command still uses OpenRouter for chat. It uses only `127.0.0.1:11434` for embeddings, and never sends the entire index to OpenRouter. Snippets returned to a hosted chat model are tool results, just like file reads. Semantic search reuses embeddings during the current Psi process; a cold search or unavailable Ollama can yield partial results or a labeled keyword fallback. Use `--search-path` to narrow large searches.
 
-### 5. Run one prompt (print mode)
+## Interactive use
 
-Use this to check tools and the provider without the TUI.
-
-**Bash**
-
-```bash
-./psi -p "list files in this directory"
-```
-
-**PowerShell / cmd**
-
-```bat
-psi.cmd -p "list files in this directory"
-```
-
-Add `--json` to emit JSONL events. Add `--no-session` if you do not want a session file.
-
-### 6. Start the interactive harness
-
-**Bash**
-
-```bash
-./psi
-```
-
-**PowerShell / cmd**
-
-```bat
-psi.cmd
-```
-
-Type a task and press Enter. The agent can `read` / `write` / `edit` files and run `bash` in the current directory.
-
-Useful TUI commands:
+Type a prompt and press Enter. Page Up/Page Down scroll the transcript and End returns to the latest output. Submitting while a turn is running queues steering for the next turn boundary. Escape requests cancellation; it does not immediately terminate an in-flight provider call.
 
 | Command | What it does |
 | --- | --- |
-| `/help` | Command list |
-| `/session` | Session path and token usage |
-| `/resume` | List sessions for this directory |
-| `/new` | Start a new session |
-| `/compact [focus]` | Compress conversation context |
-| `/thinking [level]` | Show, cycle, or set thinking |
-| `/model [name]` | List or switch provider |
+| `/help` | Show commands |
+| `/session` | Show the session file, tool mode, and usage |
+| `/resume [id]` | List saved chats or open one and restore its transcript |
+| `/new [name]`, `/name <name>` | Start or rename a chat |
+| `/tree [id]`, `/fork [id]`, `/clone` | Inspect branches, switch branches, or copy a branch to a new chat |
+| `/compact [focus]` | Replace older context with a local summary |
+| `/model [provider]` | Show or switch providers |
+| `/memory` | Show editable notes for this workspace |
 | `/skill:name [args]` | Expand a skill into the prompt |
-| `!cmd` | Run a shell command and send stdout to the model |
-| `/quit` | Exit |
+| `!command` | Run a shell command and add its output to the prompt; requires `--tools shell` |
+| `/quit` or Ctrl+C | Exit |
 
-Enter while a turn is running queues a steer. Escape aborts. Ctrl+C also exits.
+### Sessions and memory
 
-### 7. Continue later
+- Sessions are JSONL files under `~/.psi/agent/sessions/` (Windows: `%USERPROFILE%\.psi\agent\sessions\`). Use `-c` or `-r` to continue the most recent chat for the current directory, `--session <id-or-path>` to open a specific chat, or `--fork <id-or-path>` to copy it. Pass `-n "my task"` to name a new or forked chat.
+- Put project rules in `AGENTS.md` or `PSI.md`. Put reusable skills in `.psi/skills/<name>/SKILL.md` and prompt templates in `.psi/prompts/<name>.md`, then invoke them with `/skill:<name>` or `/<name>`.
+- Edit `.psi/memory.md` to keep durable decisions and notes for this workspace. New chats include up to 16 KiB of those notes. Use `/memory` to inspect what would be loaded and `/new` to start a chat with updated notes. Keep credentials and other sensitive information out of the file.
 
-Sessions are JSONL files under `~/.psi/agent/sessions/` (on Windows, `%USERPROFILE%\.psi\agent\sessions\`).
+## Print and RPC modes
 
-```bash
-./psi -c
-./psi --session <path-or-id>
-```
-
-```bat
-psi.cmd -c
-psi.cmd --session <path-or-id>
-```
-
-`-c` / `-r` resume the most recent session for the current directory. `-n "my task"` names a new session.
-
-### Optional: run through sbt
-
-If you prefer not to use the launchers:
-
-```bash
-sbt "psi-cli/run -- --help"
-sbt "psi-cli/run -- -p \"list files in this directory\""
-sbt "psi-cli/run"
-```
+Use `-p` / `--print` for a single prompt and `--json` for JSONL events. Use `--rpc` for UTF-8 JSONL on stdin/stdout. Supply a string `id` to correlate responses:
 
 ```powershell
-sbt "psi-cli/run -- --help"
-sbt "psi-cli/run -- -p ""list files in this directory"""
-sbt "psi-cli/run"
+'{"type":"get_state","id":"setup"}' | .\psi.cmd --rpc --provider ollama-local --no-session
 ```
 
-### Flags
+```bash
+printf '%s\n' '{"type":"get_state","id":"setup"}' | bash ./psi --rpc --provider ollama-local --no-session
+```
 
-- `-p` / `--print` one-shot prompt
-- `--json` JSONL events with print mode
-- `--rpc` stdin/stdout JSONL protocol (`prompt`, `get_state`, `get_messages`, `compact`, `new_session`, `abort`, `steer`, `follow_up`, `set_model`, …)
-- `-c` / `-r` continue the most recent session for this directory
-- `--no-session` ephemeral
-- `-n` session name
-- `--session` load a session file path or id
-- `--fork` fork a session file path or id into a new session
+The `prompt` request takes `message`. Psi streams events during a turn and sends a response at the end; `steer`, `follow_up`, and `abort` can be sent meanwhile. Other requests include `get_messages`, `new_session`, `compact`, `set_leaf` (with `leafId`), and `set_model`. Malformed requests receive errors without closing the connection.
 
-In `--rpc` mode, prompts run in the background while Psi continues reading JSONL
-commands. Prompt events stream as they occur and the prompt response is emitted
-when the turn finishes, so `abort`, `steer`, and `follow_up` can be sent while a
-turn is active.
+## Build and package
+
+Run `sbt test` for the offline Scala test suite. Run `sbt "psi-cli/stage"` after updating a staged checkout. Build a standalone archive with `sbt "psi-cli/Universal/packageBin"`; the ZIP is under `modules/cli/target/universal/`. After extraction, use `bin/psi` on Unix or `bin\psi.cmd` on Windows. The build pipeline tests the packaged launchers on Linux and Windows.
 
 ## Layout
 
@@ -211,6 +125,4 @@ turn is active.
 
 Dependencies are Maven Central only: `org.llm4s %% core % 0.3.4` and `org.llm4s %% termflow % 0.4.0`.
 
-## Kleisli graphs
-
-LangGraph-style workflows live in `psi.graph`. Nodes are `Kleisli[Result, S, S]`; the llm4s agent loop stays inside a node (`CodingGraph` is plan then act). This is orchestration, not a second tool runtime.
+Psi is currently a local harness, not a hosted platform. Per-action approvals, interactive PTYs, diff review, MCP, delegated agents, and scheduled runs are future milestones; there is no desktop app or messaging gateway.

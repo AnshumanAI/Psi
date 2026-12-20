@@ -32,3 +32,18 @@ class ProviderSelectSpec extends AnyFunSuite:
   test("empty env fails closed") {
     assert(ProviderSelect.name(Map.empty).isLeft)
   }
+
+  test("explicit provider overrides the environment and supports local defaults") {
+    val env = Map("PSI_PROVIDER" -> "openai-main", "LLM4S_PROVIDER" -> "anthropic-main")
+    assert(ProviderSelect.name(env, Some("ollama-local")) == Right("ollama-local"))
+    assert(ProviderSelect.name(env, Some("unknown")).isLeft)
+    assert(ProviderSelect.missingInputs("ollama-local", Map.empty).isEmpty)
+  }
+
+  test("provider diagnostics recognize alternate credential names and Azure endpoint requirements") {
+    assert(ProviderSelect.missingInputs("gemini-main", Map("GOOGLE_API_KEY" -> "configured")).isEmpty)
+    assert(
+      ProviderSelect.missingInputs("azure-main", Map("AZURE_API_KEY" -> "configured")) ==
+        Seq("AZURE_API_BASE or AZURE_ENDPOINT")
+    )
+  }

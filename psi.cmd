@@ -1,6 +1,5 @@
 @echo off
-setlocal EnableDelayedExpansion
+setlocal DisableDelayedExpansion
 rem Forward to PowerShell so paths with parentheses (e.g. C:\Users\Name(work)\...) work.
-set "SCRIPT=%~dp0psi.ps1"
-powershell -NoProfile -ExecutionPolicy Bypass -File "!SCRIPT!" %*
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0psi.ps1" %*
 exit /b %ERRORLEVEL%

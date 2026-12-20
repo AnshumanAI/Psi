@@ -1,7 +1,11 @@
 $ErrorActionPreference = "Stop"
-$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$StageHome = Join-Path $Root "modules\cli\target\universal\stage"
-$LibDir = Join-Path $StageHome "lib"
+$Root = $PSScriptRoot
+$SourceCheckout = Test-Path -LiteralPath (Join-Path $Root "build.sbt") -PathType Leaf
+$LibDir = if ($SourceCheckout) {
+  Join-Path $Root "modules\cli\target\universal\stage\lib"
+} else {
+  Join-Path (Split-Path -Parent $Root) "lib"
+}
 
 function Resolve-Java {
   $candidates = @()
@@ -17,7 +21,7 @@ function Resolve-Java {
   throw "java not found on PATH. Install JDK 21+ (sbt 1.11+ is needed for the first build)."
 }
 
-if (-not (Test-Path -LiteralPath $LibDir)) {
+if ($SourceCheckout -and -not (Test-Path -LiteralPath $LibDir -PathType Container)) {
   if (-not (Get-Command sbt -ErrorAction SilentlyContinue)) {
     throw "sbt not found on PATH. Install sbt 1.11+ and JDK 21+."
   }
@@ -30,21 +34,20 @@ if (-not (Test-Path -LiteralPath $LibDir)) {
   }
 }
 
-if (-not (Test-Path -LiteralPath $LibDir)) {
-  throw "Failed to build psi. Expected jars in $LibDir"
+if (-not (Test-Path -LiteralPath $LibDir -PathType Container)) {
+  throw "Psi libraries not found in $LibDir. Re-extract the distribution or rebuild the checkout."
 }
 
 $Java = Resolve-Java
-$Jars = @(Get-ChildItem -LiteralPath $LibDir -Filter *.jar | ForEach-Object { $_.FullName })
-if ($Jars.Count -eq 0) {
-  throw "No jars in $LibDir"
+$AppJar = Get-ChildItem -LiteralPath $LibDir -Filter "dev.psi.psi-cli-*.jar" -File | Select-Object -First 1
+if (-not $AppJar) {
+  throw "Psi application jar not found in $LibDir. Re-extract the distribution or run sbt psi-cli/stage."
 }
-$Classpath = $Jars -join [IO.Path]::PathSeparator
+$Classpath = Join-Path $LibDir "*"
 $JavaOpts = @()
 if ($env:JAVA_OPTS) { $JavaOpts += $env:JAVA_OPTS.Split(" ", [StringSplitOptions]::RemoveEmptyEntries) }
 if ($env:PSI_OPTS) { $JavaOpts += $env:PSI_OPTS.Split(" ", [StringSplitOptions]::RemoveEmptyEntries) }
 
-# Prefer a direct java launch so paths like C:\Users\Name(work)\... work.
-# The native-packager .bat treats ')' as a block delimiter.
+# Java expands the wildcard without listing every jar on the Windows command line.
 & $Java @JavaOpts -cp $Classpath psi.cli.PsiMain @args
 exit $LASTEXITCODE

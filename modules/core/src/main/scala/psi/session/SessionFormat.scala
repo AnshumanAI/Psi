@@ -8,12 +8,12 @@ import java.util.UUID
 import scala.util.Random
 
 final case class SessionHeader(
-  version: Int,
-  id: String,
-  timestamp: String,
-  cwd: String,
-  name: Option[String],
-  parentSession: Option[String] = None
+    version: Int,
+    id: String,
+    timestamp: String,
+    cwd: String,
+    name: Option[String],
+    parentSession: Option[String] = None
 )
 
 object SessionHeader:
@@ -36,64 +36,73 @@ sealed trait SessionEntry:
   def tpe: String
 
 final case class MessageEntry(
-  id: String,
-  parentId: Option[String],
-  timestamp: String,
-  message: Message
+    id: String,
+    parentId: Option[String],
+    timestamp: String,
+    message: Message
 ) extends SessionEntry:
   def tpe: String = "message"
 
 final case class CompactionEntry(
-  id: String,
-  parentId: Option[String],
-  timestamp: String,
-  summary: String,
-  tokensBefore: Int,
-  firstKeptEntryId: Option[String] = None
+    id: String,
+    parentId: Option[String],
+    timestamp: String,
+    summary: String,
+    tokensBefore: Int,
+    firstKeptEntryId: Option[String] = None
 ) extends SessionEntry:
   def tpe: String = "compaction"
 
 final case class BranchSummaryEntry(
-  id: String,
-  parentId: Option[String],
-  timestamp: String,
-  summary: String,
-  fromId: Option[String]
+    id: String,
+    parentId: Option[String],
+    timestamp: String,
+    summary: String,
+    fromId: Option[String]
 ) extends SessionEntry:
   def tpe: String = "branch_summary"
 
 final case class ModelChangeEntry(
-  id: String,
-  parentId: Option[String],
-  timestamp: String,
-  provider: String,
-  modelId: String
+    id: String,
+    parentId: Option[String],
+    timestamp: String,
+    provider: String,
+    modelId: String
 ) extends SessionEntry:
   def tpe: String = "model_change"
 
 final case class ThinkingLevelChangeEntry(
-  id: String,
-  parentId: Option[String],
-  timestamp: String,
-  thinkingLevel: String
+    id: String,
+    parentId: Option[String],
+    timestamp: String,
+    thinkingLevel: String
 ) extends SessionEntry:
   def tpe: String = "thinking_level_change"
 
 final case class LabelEntry(
-  id: String,
-  parentId: Option[String],
-  timestamp: String,
-  targetId: String,
-  label: String
+    id: String,
+    parentId: Option[String],
+    timestamp: String,
+    targetId: String,
+    label: String
 ) extends SessionEntry:
   def tpe: String = "label"
 
+final case class SessionNameEntry(
+    id: String,
+    parentId: Option[String],
+    timestamp: String,
+    sessionId: String,
+    name: String
+) extends SessionEntry:
+  def tpe: String = "session_name"
+
 final case class UnknownEntry(
-  id: String,
-  parentId: Option[String],
-  timestamp: String,
-  tpe: String,
-  raw: ujson.Value
+    id: String,
+    parentId: Option[String],
+    timestamp: String,
+    tpe: String,
+    raw: ujson.Value
 ) extends SessionEntry
 
 object SessionIds:
@@ -113,18 +122,15 @@ object SessionCodec:
     header.parentSession.foreach(p => obj("parentSession") = p)
     ujson.write(obj)
 
-  def writeEntry(entry: SessionEntry): String = entry match
-    case unknown: UnknownEntry => ujson.write(unknown.raw)
-    case known                 => writeKnownEntry(known)
-
-  private def writeKnownEntry(entry: SessionEntry): String =
-    val obj = ujson.Obj(
+  def writeEntry(entry: SessionEntry): String =
+    lazy val obj = ujson.Obj(
       "type"      -> entry.tpe,
       "id"        -> entry.id,
       "parentId"  -> entry.parentId.map(ujson.Str(_)).getOrElse(ujson.Null),
       "timestamp" -> entry.timestamp
     )
     entry match
+      case unknown: UnknownEntry => return ujson.write(unknown.raw)
       case MessageEntry(_, _, _, message) =>
         obj("message") = ujson.read(write(message))
       case CompactionEntry(_, _, _, summary, tokensBefore, firstKept) =>
@@ -142,6 +148,9 @@ object SessionCodec:
       case LabelEntry(_, _, _, targetId, label) =>
         obj("targetId") = targetId
         obj("label") = label
+      case SessionNameEntry(_, _, _, sessionId, name) =>
+        obj("sessionId") = sessionId
+        obj("name") = name
     ujson.write(obj)
 
   def readHeader(line: String): Either[String, SessionHeader] =
@@ -150,16 +159,17 @@ object SessionCodec:
       if obj.get("type").flatMap(_.strOpt).contains("session") then
         val version = obj("version").num.toInt
         if version <= 0 then Left(s"unsupported session version: $version")
-        else Right(
-          SessionHeader(
-            version = version,
-            id = obj("id").str,
-            timestamp = obj("timestamp").str,
-            cwd = obj("cwd").str,
-            name = obj.get("name").flatMap(_.strOpt),
-            parentSession = obj.get("parentSession").flatMap(_.strOpt)
+        else
+          Right(
+            SessionHeader(
+              version = version,
+              id = obj("id").str,
+              timestamp = obj("timestamp").str,
+              cwd = obj("cwd").str,
+              name = obj.get("name").flatMap(_.strOpt),
+              parentSession = obj.get("parentSession").flatMap(_.strOpt)
+            )
           )
-        )
       else Left("first line is not a session header")
     catch case ex: Exception => Left(ex.getMessage)
 
@@ -189,65 +199,68 @@ object SessionCodec:
     "branch_summary",
     "model_change",
     "thinking_level_change",
-    "label"
+    "label",
+    "session_name"
   )
 
   // Versions 1 and 2 have the same known entry shapes as version 3. Keep
   // separate dispatch points so a future format change can branch by version.
   private def readEntryV1(
-    tpe: String,
-    obj: collection.Map[String, ujson.Value],
-    id: String,
-    parentId: Option[String],
-    timestamp: String
+      tpe: String,
+      obj: collection.Map[String, ujson.Value],
+      id: String,
+      parentId: Option[String],
+      timestamp: String
   ): Either[String, SessionEntry] = readKnownEntry(tpe, obj, id, parentId, timestamp)
 
   private def readEntryV2(
-    tpe: String,
-    obj: collection.Map[String, ujson.Value],
-    id: String,
-    parentId: Option[String],
-    timestamp: String
+      tpe: String,
+      obj: collection.Map[String, ujson.Value],
+      id: String,
+      parentId: Option[String],
+      timestamp: String
   ): Either[String, SessionEntry] = readKnownEntry(tpe, obj, id, parentId, timestamp)
 
   private def readEntryV3(
-    tpe: String,
-    obj: collection.Map[String, ujson.Value],
-    id: String,
-    parentId: Option[String],
-    timestamp: String
+      tpe: String,
+      obj: collection.Map[String, ujson.Value],
+      id: String,
+      parentId: Option[String],
+      timestamp: String
   ): Either[String, SessionEntry] = readKnownEntry(tpe, obj, id, parentId, timestamp)
 
   private def readKnownEntry(
-    tpe: String,
-    obj: collection.Map[String, ujson.Value],
-    id: String,
-    parentId: Option[String],
-    timestamp: String
+      tpe: String,
+      obj: collection.Map[String, ujson.Value],
+      id: String,
+      parentId: Option[String],
+      timestamp: String
   ): Either[String, SessionEntry] =
-      tpe match
-        case "message" =>
-          Right(MessageEntry(id, parentId, timestamp, read[Message](obj("message"))))
-        case "compaction" =>
-          Right(
-            CompactionEntry(
-              id,
-              parentId,
-              timestamp,
-              obj("summary").str,
-              obj("tokensBefore").num.toInt,
-              strOpt(obj, "firstKeptEntryId")
-            )
+    tpe match
+      case "message" =>
+        Right(MessageEntry(id, parentId, timestamp, read[Message](obj("message"))))
+      case "compaction" =>
+        Right(
+          CompactionEntry(
+            id,
+            parentId,
+            timestamp,
+            obj("summary").str,
+            obj("tokensBefore").num.toInt,
+            strOpt(obj, "firstKeptEntryId")
           )
-        case "branch_summary" =>
-          Right(BranchSummaryEntry(id, parentId, timestamp, obj("summary").str, strOpt(obj, "fromId")))
-        case "model_change" =>
-          Right(ModelChangeEntry(id, parentId, timestamp, obj("provider").str, obj("modelId").str))
-        case "thinking_level_change" =>
-          Right(ThinkingLevelChangeEntry(id, parentId, timestamp, obj("thinkingLevel").str))
-        case "label" =>
-          Right(LabelEntry(id, parentId, timestamp, obj("targetId").str, obj("label").str))
-        case _ => Left("unknown entry type")
+        )
+      case "branch_summary" =>
+        Right(BranchSummaryEntry(id, parentId, timestamp, obj("summary").str, strOpt(obj, "fromId")))
+      case "model_change" =>
+        Right(ModelChangeEntry(id, parentId, timestamp, obj("provider").str, obj("modelId").str))
+      case "thinking_level_change" =>
+        Right(ThinkingLevelChangeEntry(id, parentId, timestamp, obj("thinkingLevel").str))
+      case "label" =>
+        Right(LabelEntry(id, parentId, timestamp, obj("targetId").str, obj("label").str))
+      case "session_name" =>
+        Right(SessionNameEntry(id, parentId, timestamp, obj("sessionId").str, obj("name").str))
+      case _ => Left("unknown entry type")
 
   private def strOpt(obj: collection.Map[String, ujson.Value], key: String): Option[String] =
     obj.get(key).flatMap(_.strOpt)

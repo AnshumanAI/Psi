@@ -3,7 +3,7 @@ package psi.resources
 import psi.session.SessionStore
 
 import java.nio.charset.StandardCharsets
-import java.nio.file.{ Files, Path }
+import java.nio.file.{Files, Path}
 
 object ResourceLoader:
   val ContextFiles: Seq[String] = Seq("AGENTS.md", "PSI.md", "CLAUDE.md")
@@ -13,7 +13,7 @@ object ResourceLoader:
     val home = SessionStore.homeDir
     val buf  = Vector.newBuilder[Path]
     buf += home
-    var cur  = Option(cwd.toAbsolutePath.normalize())
+    var cur   = Option(cwd.toAbsolutePath.normalize())
     val chain = List.newBuilder[Path]
     var stop  = false
     while cur.isDefined && !stop do
@@ -39,11 +39,15 @@ object ResourceLoader:
   def systemAddition(cwd: Path): Option[String] =
     val files  = loadContextFiles(cwd)
     val skills = Skills.catalogXml(Skills.load(cwd))
-    val parts  = List(
+    val memory = ProjectMemory.read(cwd).toOption.flatten
+    val parts = List(
       Option.when(files.nonEmpty)(
         files.map { case (name, body) => s"## $name\n$body" }.mkString("Project context files:\n\n", "\n\n", "")
       ),
-      Option.when(skills.nonEmpty)(s"Available skills. Use the read tool on the skill location when needed.\n$skills")
+      memory.map(notes => s"Project memory (${ProjectMemory.RelativePath}):\n\n$notes"),
+      Option.when(skills.nonEmpty)(
+        s"Available skills. Read workspace skill files as needed, or ask the user to invoke a skill with /skill:<name>.\n$skills"
+      )
     ).flatten
     if parts.isEmpty then None else Some(parts.mkString("\n\n"))
 

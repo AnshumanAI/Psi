@@ -19,9 +19,18 @@ if [[ ! -d "$LIB_DIR" ]]; then
   exit 1
 fi
 
-if [[ -x "$STAGE" && "$(uname -s 2>/dev/null || true)" != MINGW* && "$(uname -s 2>/dev/null || true)" != MSYS* && "$(uname -s 2>/dev/null || true)" != CYGWIN* ]]; then
-  exec "$STAGE" "$@"
-fi
+CLASSPATH_DIR="$LIB_DIR"
+case "$(uname -s 2>/dev/null || true)" in
+  MINGW*|MSYS*|CYGWIN*)
+    # Native Java needs a Windows path; MSYS does not reliably translate the wildcard.
+    CLASSPATH_DIR="$(cygpath -m "$LIB_DIR")"
+    ;;
+  *)
+    if [[ -x "$STAGE" ]]; then
+      exec "$STAGE" "$@"
+    fi
+    ;;
+esac
 
 JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/java}"
 if [[ -z "${JAVA_BIN}" || ! -x "${JAVA_BIN}" ]]; then
@@ -32,20 +41,6 @@ if [[ -z "${JAVA_BIN}" ]]; then
   exit 1
 fi
 
-# Git Bash / MSYS: skip the native-packager .bat (')' in Windows paths breaks cmd).
-SEP=":"
-case "$(uname -s 2>/dev/null || true)" in
-  MINGW*|MSYS*|CYGWIN*) SEP=";" ;;
-esac
-
-CP=""
-for jar in "$LIB_DIR"/*.jar; do
-  if [[ -z "$CP" ]]; then
-    CP="$jar"
-  else
-    CP="$CP$SEP$jar"
-  fi
-done
-
+# Java expands the jar wildcard without exceeding Windows command-line limits.
 # shellcheck disable=SC2086
-exec "$JAVA_BIN" ${JAVA_OPTS:-} ${PSI_OPTS:-} -cp "$CP" psi.cli.PsiMain "$@"
+exec "$JAVA_BIN" ${JAVA_OPTS:-} ${PSI_OPTS:-} -cp "$CLASSPATH_DIR/*" psi.cli.PsiMain "$@"
